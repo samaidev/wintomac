@@ -1,0 +1,614 @@
+// Package verify independently parses wintomac-produced DMG and HFS+
+// structures against the on-disk specs (Apple TN1150, libdmg UDIF layout).
+// It exists so the Go test suite can check the emitted files the way macOS
+// would read them: every field is re-derived from the byte layout, never
+// from in-memory state shared with the writers.
+package verify
+
+import (
+	"bytes"
+	"compress/zlib"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/xml"
+	"fmt"
+	"hash/crc32"
+	"io"
+	"strings"
+	"unicode/utf16"
+)
+
+// ---------------------------------------------------------------------------
+// minimal XML plist reader (enough for Info.plist and the blkx resource fork)
+// ---------------------------------------------------------------------------
+
+// PValue is a parsed plist value: map[string]PValue, []PValue, string, bool,
+// int64, float64, or []byte (plist <data>, base64-decoded).
+type PValue any
+
+// ReadXMLPlist parses an XML plist document.
+func ReadXMLPlist(b []byte) (PValue, error) {
+	d := xml.NewDecoder(bytes.NewReader(b))
+	d.Strict = false
+	p := &plistParser{}
+	v, err := p.parseValue(d)
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+type plistParser struct{}
+
+func (p *plistParser) parseValue(d *xml.Decoder) (PValue, error) {
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return nil, err
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			return p.parseElement(d, t)
+		case xml.EndElement, xml.CharData:
+			// skip whitespace between tags
+		}
+	}
+}
+
+func (p *plistParser) parseElement(d *xml.Decoder, se xml.StartElement) (PValue, error) {
+	switch se.Name.Local {
+	case "plist":
+		// wrapper element: descend
+		return p.parseValue(d)
+	case "dict":
+		m := map[string]PValue{}
+		var key string
+		expectKey := true
+		for {
+			tok, err := d.Token()
+			if err != nil {
+				return nil, err
+			}
+			switch t := tok.(type) {
+			case xml.StartElement:
+				switch t.Name.Local {
+				case "key":
+					s, err := p.text(d)
+					if err != nil {
+						return nil, err
+					}
+					key = s
+					expectKey = false
+				default:
+					v, err := p.parseElement(d, t)
+					if err != nil {
+						return nil, err
+					}
+					if expectKey {
+						return nil, fmt.Errorf("verify/plist: dict value without key %q", t.Name.Local)
+					}
+					m[key] = v
+					expectKey = true
+				}
+			case xml.EndElement:
+				return m, nil
+			}
+		}
+	case "array":
+		var arr []PValue
+		for {
+			tok, err := d.Token()
+			if err != nil {
+				return nil, err
+			}
+			switch t := tok.(type) {
+			case xml.StartElement:
+				v, err := p.parseElement(d, t)
+				if err != nil {
+					return nil, err
+				}
+				arr = append(arr, v)
+			case xml.EndElement:
+				return arr, nil
+			}
+		}
+	case "string":
+		return p.text(d)
+	case "data":
+		// strip line breaks / indentation Apple-style writers insert
+		s := strings.Join(strings.Fields(mustText(d)), "")
+		return base64.StdEncoding.DecodeString(s)
+	case "integer":
+		var v int64
+		s := strings.TrimSpace(mustText(d))
+		_, err := fmt.Sscanf(s, "%d", &v)
+		return v, err
+	case "real":
+		var v float64
+		s := strings.TrimSpace(mustText(d))
+		_, err := fmt.Sscanf(s, "%g", &v)
+		return v, err
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return nil, fmt.Errorf("verify/plist: unsupported element %q", se.Name.Local)
+	}
+}
+
+func (p *plistParser) text(d *xml.Decoder) (string, error) {
+	var sb strings.Builder
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			return "", err
+		}
+		switch t := tok.(type) {
+		case xml.CharData:
+			sb.Write(t)
+		case xml.EndElement:
+			return sb.String(), nil
+		}
+	}
+}
+
+// mustText drains the element content; panics never happen in practice
+// because the preceding parseElement consumed the StartElement already.
+func mustText(d *xml.Decoder) string {
+	var sb strings.Builder
+	for {
+		tok, err := d.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.CharData:
+			sb.Write(t)
+		case xml.EndElement:
+			return sb.String()
+		}
+	}
+	return sb.String()
+}
+
+// ---------------------------------------------------------------------------
+// UDIF (koly) parsing
+// ---------------------------------------------------------------------------
+
+// DMGInfo summarizes a parsed DMG.
+type DMGInfo struct {
+	DataForkLen  uint64
+	XMLLen       uint64
+	TotalSectors uint64
+	DataForkCRC  uint32
+	MishCRC      uint32
+	Image        []byte // decompressed HFS+ volume image
+}
+
+// VerifyDMG fully parses a UDIF dmg: koly trailer fields, XML plist, mish
+// block, run table, zlib/raw decompression, and both CRC32 checksums.
+func VerifyDMG(dmg []byte) (*DMGInfo, error) {
+	if len(dmg) < 512 {
+		return nil, fmt.Errorf("verify/dmg: too small")
+	}
+	koly := dmg[len(dmg)-512:]
+	if string(koly[0:4]) != "koly" {
+		return nil, fmt.Errorf("verify/dmg: bad koly magic %q", koly[0:4])
+	}
+	if got := binary.BigEndian.Uint32(koly[4:]); got != 4 {
+		return nil, fmt.Errorf("verify/dmg: koly version %d != 4", got)
+	}
+	if got := binary.BigEndian.Uint32(koly[8:]); got != 512 {
+		return nil, fmt.Errorf("verify/dmg: koly headerSize %d != 512", got)
+	}
+	dataLen := binary.BigEndian.Uint64(koly[32:])
+	rsrcOff := binary.BigEndian.Uint64(koly[40:])
+	rsrcLen := binary.BigEndian.Uint64(koly[48:])
+	xmlOff := binary.BigEndian.Uint64(koly[216:])
+	xmlLen := binary.BigEndian.Uint64(koly[224:])
+	variant := binary.BigEndian.Uint32(koly[488:])
+	sectors := binary.BigEndian.Uint64(koly[492:])
+	if rsrcOff != dataLen || xmlOff != dataLen || xmlLen != rsrcLen {
+		return nil, fmt.Errorf("verify/dmg: fork layout mismatch: dataLen=%d rsrcOff=%d xmlOff=%d xmlLen=%d rsrcLen=%d",
+			dataLen, rsrcOff, xmlOff, xmlLen, rsrcLen)
+	}
+	if dataLen+rsrcLen+512 != uint64(len(dmg)) {
+		return nil, fmt.Errorf("verify/dmg: total size mismatch: %d+%d+512 != %d", dataLen, rsrcLen, len(dmg))
+	}
+	if variant != 1 {
+		return nil, fmt.Errorf("verify/dmg: imageVariant %d != 1", variant)
+	}
+	dataCRC := binary.BigEndian.Uint32(koly[88:])
+	if got := crc32.ChecksumIEEE(dmg[:dataLen]); got != dataCRC {
+		return nil, fmt.Errorf("verify/dmg: dataFork CRC %08x != stored %08x", got, dataCRC)
+	}
+
+	// plist -> blkx -> mish
+	root, err := ReadXMLPlist(dmg[dataLen : dataLen+rsrcLen])
+	if err != nil {
+		return nil, fmt.Errorf("verify/dmg: plist: %w", err)
+	}
+	rf, ok := root.(map[string]PValue)["resource-fork"].(map[string]PValue)
+	if !ok {
+		return nil, fmt.Errorf("verify/dmg: no resource-fork dict")
+	}
+	blkx, ok := rf["blkx"].([]PValue)
+	if !ok || len(blkx) != 1 {
+		return nil, fmt.Errorf("verify/dmg: expected exactly one blkx entry")
+	}
+	e0 := blkx[0].(map[string]PValue)
+	mish, ok := e0["Data"].([]byte)
+	if !ok {
+		return nil, fmt.Errorf("verify/dmg: blkx entry has no Data")
+	}
+	if string(mish[0:4]) != "mish" {
+		return nil, fmt.Errorf("verify/dmg: bad mish magic")
+	}
+	mishSectors := binary.BigEndian.Uint64(mish[16:])
+	if mishSectors != sectors {
+		return nil, fmt.Errorf("verify/dmg: mish sectorCount %d != koly %d", mishSectors, sectors)
+	}
+	mishCRC := binary.BigEndian.Uint32(mish[72:])
+	runCount := binary.BigEndian.Uint32(mish[200:])
+
+	// decompress all runs
+	var img bytes.Buffer
+	var parsedRuns uint32
+	i := 204
+	for {
+		if i+40 > len(mish) {
+			return nil, fmt.Errorf("verify/dmg: run table overruns mish")
+		}
+		rt := binary.BigEndian.Uint32(mish[i:])
+		ss := binary.BigEndian.Uint64(mish[i+8:])
+		sc := binary.BigEndian.Uint64(mish[i+16:])
+		co := binary.BigEndian.Uint64(mish[i+24:])
+		cl := binary.BigEndian.Uint64(mish[i+32:])
+		i += 40
+		if rt == 0xFFFFFFFF {
+			break
+		}
+		parsedRuns++
+		switch rt {
+		case 0x80000005: // zlib
+			zr, err := zlib.NewReader(bytes.NewReader(dmg[co : co+cl]))
+			if err != nil {
+				return nil, fmt.Errorf("verify/dmg: zlib run %d: %w", parsedRuns, err)
+			}
+			n, err := io.Copy(&img, zr)
+			zr.Close()
+			if err != nil {
+				return nil, fmt.Errorf("verify/dmg: zlib run %d: %w", parsedRuns, err)
+			}
+			if uint64(n) != sc*512 {
+				return nil, fmt.Errorf("verify/dmg: run %d decompressed %d != %d", parsedRuns, n, sc*512)
+			}
+		case 2: // raw
+			if uint64(len(dmg[co:co+cl])) != sc*512 {
+				return nil, fmt.Errorf("verify/dmg: raw run %d length %d != %d", parsedRuns, cl, sc*512)
+			}
+			img.Write(dmg[co : co+cl])
+		case 0: // zero fill
+			img.Write(make([]byte, sc*512))
+		default:
+			return nil, fmt.Errorf("verify/dmg: unknown run type %08x", rt)
+		}
+		if ss*512 != uint64(img.Len())-sc*512 {
+			return nil, fmt.Errorf("verify/dmg: run %d sector gap: start %d != %d", parsedRuns, ss, uint64(img.Len())-sc*512)
+		}
+	}
+	if parsedRuns != runCount-1 { // runCount includes the end marker
+		return nil, fmt.Errorf("verify/dmg: parsed %d runs, mish says %d", parsedRuns, runCount)
+	}
+	if uint64(img.Len()) != sectors*512 {
+		return nil, fmt.Errorf("verify/dmg: image %d bytes != sectors*512 %d", img.Len(), sectors*512)
+	}
+	if got := crc32.ChecksumIEEE(img.Bytes()); got != mishCRC {
+		return nil, fmt.Errorf("verify/dmg: image CRC %08x != mish stored %08x", got, mishCRC)
+	}
+	return &DMGInfo{
+		DataForkLen:  dataLen,
+		XMLLen:       rsrcLen,
+		TotalSectors: sectors,
+		DataForkCRC:  dataCRC,
+		MishCRC:      mishCRC,
+		Image:        img.Bytes(),
+	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// HFS+ parsing
+// ---------------------------------------------------------------------------
+
+const (
+	vhOffset = 1024
+	blockSz  = 4096
+)
+
+// CatalogEntry is one parsed catalog record.
+type CatalogEntry struct {
+	Parent   uint32
+	CNID     uint32
+	Name     string
+	IsDir    bool
+	IsThread bool
+	Mode     uint16
+	Logical  uint64
+	Blocks   uint32
+	Extents  [][2]uint32 // {startBlock, count}
+	Data     []byte      // reconstructed file content (files only)
+	RecType  int16
+}
+
+// Catalog is a parsed HFS+ volume.
+type Catalog struct {
+	VolumeName  string
+	ByCNID      map[uint32]*CatalogEntry // includes thread records' targets
+	Records     []*CatalogEntry          // every record in catalog order
+	Files       map[string]*CatalogEntry // name -> file record
+	Folders     map[string]*CatalogEntry // name -> folder record
+	FileCount   uint32
+	FolderCount uint32
+	NextCNID    uint32
+	UsedBlocks  uint32
+	TotalBlocks uint32
+	FreeBlocks  uint32
+}
+
+// VerifyHFS parses an HFS+ image per TN1150 and validates the parts that
+// mount failures are made of: volume header fork positions (80-byte fork
+// structs at 112/192/272/352), catalog record sizes (248-byte file records),
+// thread record types, unix mode bits, the allocation bitmap, and file
+// content reconstructed through extent descriptors.
+func VerifyHFS(img []byte) (*Catalog, error) {
+	if len(img) < 2*vhOffset+512 {
+		return nil, fmt.Errorf("verify/hfs: image too small")
+	}
+	vh := img[vhOffset : vhOffset+512]
+	if string(vh[0:2]) != "H+" {
+		return nil, fmt.Errorf("verify/hfs: bad signature %q", vh[0:2])
+	}
+	if v := binary.BigEndian.Uint16(vh[2:]); v != 4 {
+		return nil, fmt.Errorf("verify/hfs: version %d != 4", v)
+	}
+	bs := binary.BigEndian.Uint32(vh[40:])
+	if bs != blockSz {
+		return nil, fmt.Errorf("verify/hfs: blockSize %d != 4096", bs)
+	}
+	totalBlocks := binary.BigEndian.Uint32(vh[44:])
+	freeBlocks := binary.BigEndian.Uint32(vh[48:])
+	nextAlloc := binary.BigEndian.Uint32(vh[52:])
+	fileCount := binary.BigEndian.Uint32(vh[32:])
+	folderCount := binary.BigEndian.Uint32(vh[36:])
+	nextCNID := binary.BigEndian.Uint32(vh[64:])
+
+	// fork structs: allocation@112, extents@192, catalog@272, attributes@352
+	forks := map[string]uint64{
+		"allocation": parseForkLogical(vh, 112),
+		"extents":    parseForkLogical(vh, 192),
+		"catalog":    parseForkLogical(vh, 272),
+		"attributes": parseForkLogical(vh, 352),
+	}
+	if forks["allocation"] == 0 {
+		return nil, fmt.Errorf("verify/hfs: allocation file fork empty")
+	}
+	if forks["catalog"] == 0 {
+		return nil, fmt.Errorf("verify/hfs: catalog file fork empty")
+	}
+	catStart, catBlocks, err := parseForkExtent0(vh, 272)
+	if err != nil {
+		return nil, err
+	}
+
+	// allocation bitmap sanity: blocks [0, nextAlloc) used, nextAlloc.. unset
+	bmStart, bmBlocks, err := parseForkExtent0(vh, 112)
+	if err != nil {
+		return nil, err
+	}
+	bmOff := int(bmStart) * blockSz
+	used := uint32(0)
+	for b := uint32(0); b < totalBlocks; b++ {
+		bit := bmOff+int(b/8) < len(img) && img[bmOff+int(b/8)]&(1<<(7-b%8)) != 0
+		if b < nextAlloc {
+			if !bit {
+				return nil, fmt.Errorf("verify/hfs: block %d below nextAllocation %d not marked used", b, nextAlloc)
+			}
+			used++
+		} else if bit {
+			return nil, fmt.Errorf("verify/hfs: block %d above nextAllocation marked used", b)
+		}
+	}
+	if freeBlocks != totalBlocks-used {
+		return nil, fmt.Errorf("verify/hfs: freeBlocks %d != total-used %d", freeBlocks, totalBlocks-used)
+	}
+	_ = bmBlocks
+
+	// catalog B-tree
+	catOff := int(catStart) * blockSz
+	nodeSize := int(binary.BigEndian.Uint16(img[catOff+32:]))
+	if nodeSize < 512 || nodeSize > 32768 || nodeSize&(nodeSize-1) != 0 {
+		return nil, fmt.Errorf("verify/hfs: bad catalog node size %d", nodeSize)
+	}
+	rootNode := binary.BigEndian.Uint32(img[catOff+16:])
+	depth := binary.BigEndian.Uint16(img[catOff+14:])
+	leafRecords := binary.BigEndian.Uint32(img[catOff+20:])
+	totalNodes := binary.BigEndian.Uint32(img[catOff+36:])
+	if depth != 1 {
+		return nil, fmt.Errorf("verify/hfs: catalog depth %d != 1 (single leaf expected)", depth)
+	}
+	if rootNode == 0 || rootNode >= totalNodes {
+		return nil, fmt.Errorf("verify/hfs: rootNode %d outside %d nodes", rootNode, totalNodes)
+	}
+	if uint64(catBlocks)*blockSz < uint64(rootNode+1)*uint64(nodeSize) {
+		return nil, fmt.Errorf("verify/hfs: catalog fork %d blocks smaller than B-tree nodes", catBlocks)
+	}
+	leaf := img[catOff+int(rootNode)*nodeSize : catOff+(int(rootNode)+1)*nodeSize]
+	if leaf[8] != 0xFF {
+		return nil, fmt.Errorf("verify/hfs: root node kind %d != -1 (leaf)", leaf[8])
+	}
+	n := int(binary.BigEndian.Uint16(leaf[10:]))
+	if int(leafRecords) != n {
+		return nil, fmt.Errorf("verify/hfs: leafRecords %d != parsed %d", leafRecords, n)
+	}
+
+	c := &Catalog{
+		ByCNID:      map[uint32]*CatalogEntry{},
+		Files:       map[string]*CatalogEntry{},
+		Folders:     map[string]*CatalogEntry{},
+		NextCNID:    nextCNID,
+		TotalBlocks: totalBlocks,
+		FreeBlocks:  freeBlocks,
+		UsedBlocks:  used,
+	}
+	// parse records
+	prevOff := 0
+	freeAt := nodeSize - 2*(n+1)
+	for i := 0; i < n; i++ {
+		at := freeAt + 2*i
+		off := int(binary.BigEndian.Uint16(leaf[at:]))
+		nextOff := int(binary.BigEndian.Uint16(leaf[at+2:])) // last entry = free space
+		if i == n-1 {
+			nextOff = int(binary.BigEndian.Uint16(leaf[freeAt+2*n:])) // free-space entry
+		}
+		if off%2 != 0 || off < 14 || off >= freeAt {
+			return nil, fmt.Errorf("verify/hfs: record %d offset %d invalid", i, off)
+		}
+		if nextOff <= off || nextOff > freeAt {
+			return nil, fmt.Errorf("verify/hfs: record %d end %d invalid", i, nextOff)
+		}
+		if off < prevOff {
+			return nil, fmt.Errorf("verify/hfs: record offsets not ascending at %d", i)
+		}
+		prevOff = off
+		keyLen := int(binary.BigEndian.Uint16(leaf[off:]))
+		parent := binary.BigEndian.Uint32(leaf[off+2:])
+		nameLen := int(binary.BigEndian.Uint16(leaf[off+6:]))
+		if keyLen != 6+2*nameLen {
+			return nil, fmt.Errorf("verify/hfs: record %d keyLen %d != 6+2*%d", i, keyLen, nameLen)
+		}
+		name := decodeUTF16BE(leaf[off+8 : off+8+2*nameLen])
+		data := leaf[off+8+2*nameLen : nextOff]
+		e := &CatalogEntry{Parent: parent, Name: name, RecType: int16(int16(binary.BigEndian.Uint16(data[0:])))}
+		switch e.RecType {
+		case 1: // folder (88 bytes)
+			if len(data) != 88 {
+				return nil, fmt.Errorf("verify/hfs: folder %q record %d bytes != 88", name, len(data))
+			}
+			e.IsDir = true
+			e.CNID = binary.BigEndian.Uint32(data[8:])
+			e.Mode = binary.BigEndian.Uint16(data[42:])
+			c.Folders[name] = e
+			c.FolderCount++
+		case 2: // file (248 bytes)
+			if len(data) != 248 {
+				return nil, fmt.Errorf("verify/hfs: file %q record %d bytes != 248 (spec: 88 fixed + 80 dataFork + 80 rsrcFork)", name, len(data))
+			}
+			e.CNID = binary.BigEndian.Uint32(data[8:])
+			e.Mode = binary.BigEndian.Uint16(data[42:])
+			e.Logical = binary.BigEndian.Uint64(data[88:96])
+			e.Blocks = binary.BigEndian.Uint32(data[100:104])
+			for k := 0; k < 8; k++ {
+				s := binary.BigEndian.Uint32(data[104+8*k:])
+				cnt := binary.BigEndian.Uint32(data[108+8*k:])
+				if s != 0 || cnt != 0 {
+					e.Extents = append(e.Extents, [2]uint32{s, cnt})
+				}
+			}
+			c.Files[name] = e
+			c.FileCount++
+		case 3, 4: // folder/file thread (10 + 2*nameLen)
+			tNameLen := int(binary.BigEndian.Uint16(data[8:]))
+			if len(data) != 10+2*tNameLen {
+				return nil, fmt.Errorf("verify/hfs: thread record %d bytes != %d", len(data), 10+2*tNameLen)
+			}
+			if nameLen != 0 {
+				return nil, fmt.Errorf("verify/hfs: thread key must have an empty name, got %q", name)
+			}
+			e.IsThread = true
+			e.CNID = parent // thread key parentID field is the CNID
+			e.Parent = binary.BigEndian.Uint32(data[4:])
+			e.Name = decodeUTF16BE(data[10:]) // real name lives in the record
+			c.Records = append(c.Records, e)
+			continue
+		default:
+			return nil, fmt.Errorf("verify/hfs: record %q unknown rectype %d", name, e.RecType)
+		}
+		c.Records = append(c.Records, e)
+		c.ByCNID[e.CNID] = e
+		// reconstruct file content through its extents
+		if e.RecType == 2 {
+			var buf bytes.Buffer
+			var covered uint64
+			for _, ext := range e.Extents {
+				s, cnt := ext[0], ext[1]
+				buf.Write(img[int(s)*blockSz : int(s+cnt)*blockSz])
+				covered += uint64(cnt) * blockSz
+			}
+			if covered < e.Logical {
+				return nil, fmt.Errorf("verify/hfs: file %q extents cover %d < logical %d", name, covered, e.Logical)
+			}
+			e.Data = buf.Bytes()[:e.Logical]
+		}
+	}
+
+	// thread-record cross-check: every file/folder has a thread with the
+	// right type, and the root folder is CNID 2 keyed by the volume name
+	threads := map[uint32]*CatalogEntry{}
+	for _, r := range c.Records {
+		if r.IsThread {
+			threads[r.CNID] = r
+		}
+	}
+	// threads carry: key parentID = cnid; record data parent = real parent
+	for _, r := range c.Records {
+		if !r.IsThread {
+			t, ok := threads[r.CNID]
+			if !ok {
+				return nil, fmt.Errorf("verify/hfs: %q (cnid %d) has no thread record", r.Name, r.CNID)
+			}
+			want := int16(3)
+			if !r.IsDir {
+				want = 4
+			}
+			if t.RecType != want {
+				return nil, fmt.Errorf("verify/hfs: thread for %q rectype %d != %d", r.Name, t.RecType, want)
+			}
+			if t.Parent != r.Parent || t.Name != r.Name {
+				return nil, fmt.Errorf("verify/hfs: thread for %q says (%d,%s)", r.Name, t.Parent, t.Name)
+			}
+		}
+	}
+	root := c.ByCNID[2]
+	if root == nil || root.Parent != 1 || root.Name == "" {
+		return nil, fmt.Errorf("verify/hfs: no root folder record (cnid 2, parent 1)")
+	}
+	c.VolumeName = root.Name
+	if fileCount != c.FileCount || folderCount != c.FolderCount {
+		return nil, fmt.Errorf("verify/hfs: VH counts files=%d folders=%d != catalog files=%d folders=%d",
+			fileCount, folderCount, c.FileCount, c.FolderCount)
+	}
+	return c, nil
+}
+
+func parseForkLogical(vh []byte, off int) uint64 {
+	return binary.BigEndian.Uint64(vh[off : off+8])
+}
+
+func parseForkExtent0(vh []byte, off int) (uint32, uint32, error) {
+	total := binary.BigEndian.Uint32(vh[off+12:])
+	s := binary.BigEndian.Uint32(vh[off+16:])
+	cnt := binary.BigEndian.Uint32(vh[off+20:])
+	if s == 0 || cnt == 0 || cnt != total {
+		return 0, 0, fmt.Errorf("verify/hfs: fork@%d invalid: total=%d start=%d count=%d", off, total, s, cnt)
+	}
+	return s, cnt, nil
+}
+
+func decodeUTF16BE(b []byte) string {
+	u := make([]uint16, len(b)/2)
+	for i := range u {
+		u[i] = binary.BigEndian.Uint16(b[2*i:])
+	}
+	return string(utf16.Decode(u))
+}

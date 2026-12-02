@@ -1,0 +1,17 @@
+# Build artifacts
+*.dmg
+*.exe
+windm*
+wintomac
+wintomac.exe
+dist/
+out/
+
+# Test artifacts
+testdata/hello/hello-darwin*
+*.zip
+
+# Go
+*.test
+*.out
+vendor/
