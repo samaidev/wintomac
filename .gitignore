@@ -1,9 +1,9 @@
 # Build artifacts
 *.dmg
 *.exe
-windm*
-wintomac
-wintomac.exe
+/windm*
+/wintomac
+/wintomac.exe
 dist/
 out/
 
