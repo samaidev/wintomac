@@ -178,12 +178,12 @@ func mustText(d *xml.Decoder) string {
 
 // DMGInfo summarizes a parsed DMG.
 type DMGInfo struct {
-	DataForkLen  uint64
-	XMLLen       uint64
-	TotalSectors uint64
-	DataForkCRC  uint32
-	MishCRC      uint32
-	Image        []byte // decompressed HFS+ volume image
+	DataForkLen    uint64
+	XMLLen         uint64
+	TotalSectors   uint64
+	HFSPartFirst   uint64 // Apple_HFS partition start sector
+	HFSPartSectors uint64 // Apple_HFS partition size in sectors
+	Image          []byte // decompressed HFS+ volume image
 }
 
 // VerifyDMG fully parses a UDIF dmg: koly trailer fields, XML plist, mish
@@ -209,23 +209,26 @@ func VerifyDMG(dmg []byte) (*DMGInfo, error) {
 	xmlLen := binary.BigEndian.Uint64(koly[224:])
 	variant := binary.BigEndian.Uint32(koly[488:])
 	sectors := binary.BigEndian.Uint64(koly[492:])
-	if rsrcOff != dataLen || xmlOff != dataLen || xmlLen != rsrcLen {
-		return nil, fmt.Errorf("verify/dmg: fork layout mismatch: dataLen=%d rsrcOff=%d xmlOff=%d xmlLen=%d rsrcLen=%d",
-			dataLen, rsrcOff, xmlOff, xmlLen, rsrcLen)
+	// modern hdiutil output (which we byte-match): the XML plist is
+	// referenced only via xmlOffset/xmlLength; resource-fork pointers and
+	// the koly checksum fields stay zero
+	if rsrcOff != 0 || rsrcLen != 0 {
+		return nil, fmt.Errorf("verify/dmg: rsrcForkOffset/Length must be zero, got %d/%d", rsrcOff, rsrcLen)
 	}
-	if dataLen+rsrcLen+512 != uint64(len(dmg)) {
-		return nil, fmt.Errorf("verify/dmg: total size mismatch: %d+%d+512 != %d", dataLen, rsrcLen, len(dmg))
+	if xmlOff != dataLen || dataLen+xmlLen+512 != uint64(len(dmg)) {
+		return nil, fmt.Errorf("verify/dmg: xml layout mismatch: dataLen=%d xmlOff=%d xmlLen=%d size=%d",
+			dataLen, xmlOff, xmlLen, len(dmg))
 	}
 	if variant != 1 {
 		return nil, fmt.Errorf("verify/dmg: imageVariant %d != 1", variant)
 	}
-	dataCRC := binary.BigEndian.Uint32(koly[88:])
-	if got := crc32.ChecksumIEEE(dmg[:dataLen]); got != dataCRC {
-		return nil, fmt.Errorf("verify/dmg: dataFork CRC %08x != stored %08x", got, dataCRC)
+	if csType := binary.BigEndian.Uint32(koly[80:]); csType != 0 {
+		return nil, fmt.Errorf("verify/dmg: koly dataForkChecksum should be empty (type 0), got %d", csType)
 	}
 
-	// plist -> blkx -> mish
-	root, err := ReadXMLPlist(dmg[dataLen : dataLen+rsrcLen])
+	// plist -> blkx -> mish (modern images carry 8 entries: MBR, GPT
+	// structures, Apple_HFS partition, free gaps)
+	root, err := ReadXMLPlist(dmg[dataLen : dataLen+xmlLen])
 	if err != nil {
 		return nil, fmt.Errorf("verify/dmg: plist: %w", err)
 	}
@@ -234,86 +237,113 @@ func VerifyDMG(dmg []byte) (*DMGInfo, error) {
 		return nil, fmt.Errorf("verify/dmg: no resource-fork dict")
 	}
 	blkx, ok := rf["blkx"].([]PValue)
-	if !ok || len(blkx) != 1 {
-		return nil, fmt.Errorf("verify/dmg: expected exactly one blkx entry")
+	if !ok || len(blkx) == 0 {
+		return nil, fmt.Errorf("verify/dmg: no blkx entries")
 	}
-	e0 := blkx[0].(map[string]PValue)
-	mish, ok := e0["Data"].([]byte)
-	if !ok {
-		return nil, fmt.Errorf("verify/dmg: blkx entry has no Data")
-	}
-	if string(mish[0:4]) != "mish" {
-		return nil, fmt.Errorf("verify/dmg: bad mish magic")
-	}
-	mishSectors := binary.BigEndian.Uint64(mish[16:])
-	if mishSectors != sectors {
-		return nil, fmt.Errorf("verify/dmg: mish sectorCount %d != koly %d", mishSectors, sectors)
-	}
-	mishCRC := binary.BigEndian.Uint32(mish[72:])
-	runCount := binary.BigEndian.Uint32(mish[200:])
 
-	// decompress all runs
-	var img bytes.Buffer
-	var parsedRuns uint32
-	i := 204
-	for {
-		if i+40 > len(mish) {
-			return nil, fmt.Errorf("verify/dmg: run table overruns mish")
+	// decompress every entry's runs and place them into the full disk image
+	disk := make([]byte, sectors*512)
+	covered := make([]bool, sectors)
+	var hfsFirst, hfsCount uint64 = ^uint64(0), 0
+	for ei, be := range blkx {
+		e0, ok := be.(map[string]PValue)
+		if !ok {
+			return nil, fmt.Errorf("verify/dmg: blkx entry %d not a dict", ei)
 		}
-		rt := binary.BigEndian.Uint32(mish[i:])
-		ss := binary.BigEndian.Uint64(mish[i+8:])
-		sc := binary.BigEndian.Uint64(mish[i+16:])
-		co := binary.BigEndian.Uint64(mish[i+24:])
-		cl := binary.BigEndian.Uint64(mish[i+32:])
-		i += 40
-		if rt == 0xFFFFFFFF {
-			break
+		mish, ok := e0["Data"].([]byte)
+		if !ok {
+			return nil, fmt.Errorf("verify/dmg: blkx entry %d has no Data", ei)
 		}
-		parsedRuns++
-		switch rt {
-		case 0x80000005: // zlib
-			zr, err := zlib.NewReader(bytes.NewReader(dmg[co : co+cl]))
-			if err != nil {
-				return nil, fmt.Errorf("verify/dmg: zlib run %d: %w", parsedRuns, err)
-			}
-			n, err := io.Copy(&img, zr)
-			zr.Close()
-			if err != nil {
-				return nil, fmt.Errorf("verify/dmg: zlib run %d: %w", parsedRuns, err)
-			}
-			if uint64(n) != sc*512 {
-				return nil, fmt.Errorf("verify/dmg: run %d decompressed %d != %d", parsedRuns, n, sc*512)
-			}
-		case 2: // raw
-			if uint64(len(dmg[co:co+cl])) != sc*512 {
-				return nil, fmt.Errorf("verify/dmg: raw run %d length %d != %d", parsedRuns, cl, sc*512)
-			}
-			img.Write(dmg[co : co+cl])
-		case 0: // zero fill
-			img.Write(make([]byte, sc*512))
-		default:
-			return nil, fmt.Errorf("verify/dmg: unknown run type %08x", rt)
+		if string(mish[0:4]) != "mish" {
+			return nil, fmt.Errorf("verify/dmg: bad mish magic in entry %d", ei)
 		}
-		if ss*512 != uint64(img.Len())-sc*512 {
-			return nil, fmt.Errorf("verify/dmg: run %d sector gap: start %d != %d", parsedRuns, ss, uint64(img.Len())-sc*512)
+		first := binary.BigEndian.Uint64(mish[8:])
+		count := binary.BigEndian.Uint64(mish[16:])
+		if first+count > sectors {
+			return nil, fmt.Errorf("verify/dmg: blkx %d range [%d,%d) overruns %d sectors", ei, first, first+count, sectors)
+		}
+		if cf, ok := e0["CFName"].(string); ok && strings.Contains(cf, "Apple_HFS") {
+			hfsFirst, hfsCount = first, count
+		}
+		mishCRC := binary.BigEndian.Uint32(mish[72:])
+		runCount := binary.BigEndian.Uint32(mish[200:])
+		var entry bytes.Buffer
+		var parsedRuns uint32
+		i := 204
+		for {
+			if i+40 > len(mish) {
+				return nil, fmt.Errorf("verify/dmg: run table overruns mish")
+			}
+			rt := binary.BigEndian.Uint32(mish[i:])
+			ss := binary.BigEndian.Uint64(mish[i+8:])
+			sc := binary.BigEndian.Uint64(mish[i+16:])
+			co := binary.BigEndian.Uint64(mish[i+24:])
+			cl := binary.BigEndian.Uint64(mish[i+32:])
+			i += 40
+			if rt == 0xFFFFFFFF {
+				break
+			}
+			parsedRuns++
+			switch rt {
+			case 0x80000005: // zlib
+				zr, err := zlib.NewReader(bytes.NewReader(dmg[co : co+cl]))
+				if err != nil {
+					return nil, fmt.Errorf("verify/dmg: zlib run %d: %w", parsedRuns, err)
+				}
+				n, err := io.Copy(&entry, zr)
+				zr.Close()
+				if err != nil {
+					return nil, fmt.Errorf("verify/dmg: zlib run %d: %w", parsedRuns, err)
+				}
+				if uint64(n) != sc*512 {
+					return nil, fmt.Errorf("verify/dmg: run %d decompressed %d != %d", parsedRuns, n, sc*512)
+				}
+			case 2: // raw
+				if uint64(cl) != sc*512 {
+					return nil, fmt.Errorf("verify/dmg: raw run %d length %d != %d", parsedRuns, cl, sc*512)
+				}
+				entry.Write(dmg[co : co+cl])
+			case 0: // zero fill
+				entry.Write(make([]byte, sc*512))
+			default:
+				return nil, fmt.Errorf("verify/dmg: unknown run type %08x", rt)
+			}
+			if ss*512 != uint64(entry.Len())-sc*512 {
+				return nil, fmt.Errorf("verify/dmg: run %d sector gap: start %d != %d", parsedRuns, ss, uint64(entry.Len())-sc*512)
+			}
+		}
+		if parsedRuns != runCount-1 { // runCount includes the end marker
+			return nil, fmt.Errorf("verify/dmg: parsed %d runs, mish says %d", parsedRuns, runCount)
+		}
+		if uint64(entry.Len()) != count*512 {
+			return nil, fmt.Errorf("verify/dmg: blkx %d image %d bytes != count*512 %d", ei, entry.Len(), count*512)
+		}
+		if got := crc32.ChecksumIEEE(entry.Bytes()); got != mishCRC {
+			return nil, fmt.Errorf("verify/dmg: blkx %d CRC %08x != mish stored %08x", ei, got, mishCRC)
+		}
+		copy(disk[first*512:first*512+count*512], entry.Bytes())
+		for s := first; s < first+count; s++ {
+			if covered[s] {
+				return nil, fmt.Errorf("verify/dmg: sector %d covered twice", s)
+			}
+			covered[s] = true
 		}
 	}
-	if parsedRuns != runCount-1 { // runCount includes the end marker
-		return nil, fmt.Errorf("verify/dmg: parsed %d runs, mish says %d", parsedRuns, runCount)
+	for s := uint64(0); s < sectors; s++ {
+		if !covered[s] {
+			return nil, fmt.Errorf("verify/dmg: sector %d not covered by any blkx entry", s)
+		}
 	}
-	if uint64(img.Len()) != sectors*512 {
-		return nil, fmt.Errorf("verify/dmg: image %d bytes != sectors*512 %d", img.Len(), sectors*512)
-	}
-	if got := crc32.ChecksumIEEE(img.Bytes()); got != mishCRC {
-		return nil, fmt.Errorf("verify/dmg: image CRC %08x != mish stored %08x", got, mishCRC)
+	if hfsFirst == ^uint64(0) {
+		return nil, fmt.Errorf("verify/dmg: no Apple_HFS partition entry found")
 	}
 	return &DMGInfo{
-		DataForkLen:  dataLen,
-		XMLLen:       rsrcLen,
-		TotalSectors: sectors,
-		DataForkCRC:  dataCRC,
-		MishCRC:      mishCRC,
-		Image:        img.Bytes(),
+		DataForkLen:    dataLen,
+		XMLLen:         xmlLen,
+		TotalSectors:   sectors,
+		Image:          disk,
+		HFSPartFirst:   hfsFirst,
+		HFSPartSectors: hfsCount,
 	}, nil
 }
 
@@ -410,9 +440,12 @@ func VerifyHFS(img []byte) (*Catalog, error) {
 	used := uint32(0)
 	for b := uint32(0); b < totalBlocks; b++ {
 		bit := bmOff+int(b/8) < len(img) && img[bmOff+int(b/8)]&(1<<(7-b%8)) != 0
-		if b < nextAlloc {
+		// used = [0, nextAllocation) plus the alternate volume header block
+		// (the last block of the volume)
+		inUse := b < nextAlloc || b == totalBlocks-1
+		if inUse {
 			if !bit {
-				return nil, fmt.Errorf("verify/hfs: block %d below nextAllocation %d not marked used", b, nextAlloc)
+				return nil, fmt.Errorf("verify/hfs: block %d should be marked used (nextAllocation %d)", b, nextAlloc)
 			}
 			used++
 		} else if bit {
@@ -461,15 +494,17 @@ func VerifyHFS(img []byte) (*Catalog, error) {
 		FreeBlocks:  freeBlocks,
 		UsedBlocks:  used,
 	}
-	// parse records
-	prevOff := 0
+	// parse records; the offset array grows DOWNWARD from the node end:
+	// record i's offset sits at nodeSize-2*(i+1), free space at nodeSize-2*(n+1)
 	freeAt := nodeSize - 2*(n+1)
+	prevOff := 0
 	for i := 0; i < n; i++ {
-		at := freeAt + 2*i
-		off := int(binary.BigEndian.Uint16(leaf[at:]))
-		nextOff := int(binary.BigEndian.Uint16(leaf[at+2:])) // last entry = free space
-		if i == n-1 {
-			nextOff = int(binary.BigEndian.Uint16(leaf[freeAt+2*n:])) // free-space entry
+		off := int(binary.BigEndian.Uint16(leaf[nodeSize-2*(i+1):]))
+		nextOff := 0
+		if i < n-1 {
+			nextOff = int(binary.BigEndian.Uint16(leaf[nodeSize-2*(i+2):]))
+		} else {
+			nextOff = int(binary.BigEndian.Uint16(leaf[freeAt:])) // free-space entry
 		}
 		if off%2 != 0 || off < 14 || off >= freeAt {
 			return nil, fmt.Errorf("verify/hfs: record %d offset %d invalid", i, off)
@@ -584,8 +619,9 @@ func VerifyHFS(img []byte) (*Catalog, error) {
 		return nil, fmt.Errorf("verify/hfs: no root folder record (cnid 2, parent 1)")
 	}
 	c.VolumeName = root.Name
-	if fileCount != c.FileCount || folderCount != c.FolderCount {
-		return nil, fmt.Errorf("verify/hfs: VH counts files=%d folders=%d != catalog files=%d folders=%d",
+	// VH folderCount excludes the root folder (CNID 2)
+	if fileCount != c.FileCount || folderCount != c.FolderCount-1 {
+		return nil, fmt.Errorf("verify/hfs: VH counts files=%d folders=%d != catalog files=%d folders=%d (minus root)",
 			fileCount, folderCount, c.FileCount, c.FolderCount)
 	}
 	return c, nil

@@ -87,7 +87,8 @@ func TestPipelineE2E(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dmg verification: %v", err)
 	}
-	cat, err := verify.VerifyHFS(info.Image)
+	hfsImage := info.Image[info.HFSPartFirst*512 : (info.HFSPartFirst+info.HFSPartSectors)*512]
+	cat, err := verify.VerifyHFS(hfsImage)
 	if err != nil {
 		t.Fatalf("hfs verification: %v", err)
 	}
@@ -158,7 +159,8 @@ func TestCLIEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CLI dmg verification: %v", err)
 	}
-	cat, err := verify.VerifyHFS(info.Image)
+	hfsImage := info.Image[info.HFSPartFirst*512 : (info.HFSPartFirst+info.HFSPartSectors)*512]
+	cat, err := verify.VerifyHFS(hfsImage)
 	if err != nil {
 		t.Fatalf("CLI hfs verification: %v", err)
 	}

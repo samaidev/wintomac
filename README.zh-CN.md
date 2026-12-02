@@ -91,15 +91,22 @@ dmgBytes, _ := dmg.Wrap(img, dmg.Options{VolumeName: "MyTool"}) // UDIF DMG
 
 包一览：`codesign`（Mach-O ad-hoc 签名）、`icns`（图标容器）、`appbundle`（bundle 组装 + 内存文件树）、`hfs`（HFS+ 卷写入）、`dmg`（UDIF 封装）、`plist`（XML + 二进制 plist 编码，零依赖）、`macho`（Mach-O 解析）。
 
+## 磁盘布局
+
+DMG 完全复刻现代 `hdiutil` 的产物（已在 macOS 15 上逐字段比对）：HFS+ 卷被包裹在 **GPT 分区表**中——保护性 MBR、主 GPT、Apple_HFS 分区、备份 GPT——blkx 表含 8 个条目。diskimages 会以错误 -192 拒绝裸单条目 blkx，因此 GPT 结构是必需的，不是装饰。
+
 ## 正确性验证
 
 `go test ./...` 会在测试中现场交叉编译一个真实 darwin 二进制，跑完整个流水线，然后**独立于写入器**重新解析产物（`internal/verify`）：
 
-- koly trailer：全部字段按规范偏移核对（dataForkLength@32、xmlOffset@216、imageVariant@488、sectorCount@**492**），两个 CRC32 重算
-- 每个 zlib/raw run 解压后**逐字节**还原原始 HFS+ 镜像
-- catalog B-tree：记录长度（文件记录 248 字节、目录记录 88 字节）、thread 记录类型（3=目录 / 4=文件）、unix mode 位（`0100755`/`040755`/`0120777`）、fork 结构位于 112/192/272/352
+- koly trailer：全部字段按规范偏移核对（dataForkLength@32、xmlOffset@216、imageVariant@488、sectorCount@**492**）；资源叉指针为零（Apple 现代风格）
+- 每个 blkx 条目的 zlib/raw run 解压、逐条目 CRC32 重算，并按扇区**完整重建整个 GPT 磁盘**
+- GPT：保护性 MBR 签名、主/备 GPT 头
+- catalog B-tree：记录长度（文件记录 248 字节、目录记录 88 字节）、偏移数组降序存放、thread 记录类型（3=目录 / 4=文件）、unix mode 位（`0100755`/`040755`/`0120777`）、fork 结构位于 112/192/272/352
 - 通过 extent 描述符重建文件内容并与输入比对
 - 签名：SuperBlob/CodeDirectory 结构、identifier、对最终镜像逐页重算 SHA-256
+
+真机冒烟测试（格式逐字段逆向自 macOS 15 的 `hdiutil` 产物）：产出的 DMG 可 `hdiutil attach` 挂载、`fsck_hfs` 可遍历、`codesign -dvvv` 可解析 ad-hoc 签名（CodeDirectory v0x20400、SHA-256）、签名后的二进制**可直接从挂载卷运行**。
 
 另有独立 Python 校验器 `tools/verify_dmg.py`，可用于校验任何 wintomac 产出的 DMG：
 
@@ -112,7 +119,8 @@ python3 tools/verify_dmg.py dist/MyTool.dmg MyTool
 - catalog B-tree 使用单个 32 KiB 叶子节点：单个 DMG 约支持 **90–100 个文件**。超出会得到明确报错（不会静默写坏卷）；多叶子 B-tree 是路线图第一位。
 - 每个文件一个连续 extent（单描述符）——对常规二进制足够；暂无 extents 溢出 spill。
 - 不支持 APFS；压缩仅 zlib；暂无 `.DS_Store` 背景图美化；无资源叉。
-- `.app` 为 ad-hoc 签名，Apple Silicon 可正常启动；对外分发如需公证（notarization），仍需 Apple 官方基础设施。
+- 只读挂载时 `fsck_hfs` 可能提示一条"volume header needs minor repair"的轻微修复项；不影响挂载与读写。
+- 签名为仅含 CodeDirectory 的 ad-hoc 签名（Apple Silicon 内核所需）。`codesign --verify` 对整个 bundle 还要求 `_CodeSignature/CodeResources` 封印；Gatekeeper 公证仍需 Apple 官方基础设施。
 
 ## 参考
 

@@ -50,7 +50,7 @@ const (
 
 	maxCatKeyLen  = 516 // kHFSMaxCatalogKeyLength (parentID + name, w/o keyLength)
 	maxExtKeyLen  = 10  // kHFSMaxExtentKeyLength
-	maxAttrKeyLen = 622 // kHFSMaxAttrKeyLength
+	maxAttrKeyLen = 266 // attributes B-tree maxKeyLength, matches hdiutil
 
 	// File mode bits (HFSPlusBSDInfo.mode carries full unix type+perm bits).
 	modeDir     = 0o40755
@@ -94,9 +94,12 @@ func Build(volumeName string, tree *appbundle.Tree, sizeBytes int64) ([]byte, er
 	w := &Writer{
 		img:         make([]byte, sizeBytes),
 		totalBlocks: total,
-		nextBlock:   3, // blocks 0..2: reserved + volume header
-		nextCNID:    firstUserCNID,
-		now:         uint32(time.Now().Unix() + hfsEpoch),
+		// block 0 holds the 1024 reserved bytes + volume header; the
+		// allocation bitmap starts immediately after it (block 1), exactly
+		// like hdiutil-created volumes
+		nextBlock: 1,
+		nextCNID:  firstUserCNID,
+		now:       uint32(time.Now().Unix() + hfsEpoch),
 	}
 	// root folder = CNID 2; its children are the volume root contents
 	w.catalog = append(w.catalog, entry{
@@ -104,7 +107,8 @@ func Build(volumeName string, tree *appbundle.Tree, sizeBytes int64) ([]byte, er
 		node: tree, cnid: rootFolderID, isDir: true,
 		valence: uint32(len(tree.Children)),
 	})
-	w.folderCount++ // the root folder record itself
+	// note: the root folder is NOT counted in the VH folderCount (matches
+	// hdiutil volumes and fsck's expectation)
 	kids := make([]*appbundle.Tree, len(tree.Children))
 	for i := range tree.Children {
 		kids[i] = &tree.Children[i]
@@ -126,6 +130,9 @@ func (w *Writer) collect(name string, t *appbundle.Tree, parent uint32) error {
 	id := w.nextCNID
 	w.nextCNID++
 	e := entry{parent: parent, name: name, node: t, cnid: id, isDir: t.IsDir}
+	if t.IsDir {
+		e.valence = uint32(len(t.Children))
+	}
 	w.catalog = append(w.catalog, e)
 	if t.IsDir {
 		w.folderCount++
@@ -146,7 +153,7 @@ func (w *Writer) collect(name string, t *appbundle.Tree, parent uint32) error {
 }
 
 func (w *Writer) layout(volumeName string) error {
-	// 1. allocation bitmap (starts at block 3, right after the VH block)
+	// 1. allocation bitmap (starts at block 1, right after the VH block)
 	bmBytes := (w.totalBlocks + 7) / 8
 	bmBlocks := (bmBytes + blockSize - 1) / blockSize
 	w.allocStart = w.nextBlock
@@ -181,23 +188,29 @@ func (w *Writer) layout(volumeName string) error {
 	}
 	// 4. extents & attributes B-trees (single empty header node each)
 	extBlock := w.nextBlock
-	w.writeEmptyBTree(extBlock, maxExtKeyLen)
+	w.writeEmptyBTree(extBlock, maxExtKeyLen, 0x2)
 	w.nextBlock++
 	attrBlock := w.nextBlock
-	w.writeEmptyBTree(attrBlock, maxAttrKeyLen)
+	w.writeEmptyBTree(attrBlock, 266, 0x6)
 	w.nextBlock++
-	// 5. allocation bitmap content: mark blocks [0, nextBlock) used
+	// 5. allocation bitmap content: mark blocks [0, nextBlock) used plus
+	// the last block (alternate volume header)
 	bm := make([]byte, bmBytes)
 	for b := uint32(0); b < w.nextBlock; b++ {
 		bm[b/8] |= 1 << (7 - b%8)
 	}
+	last := w.totalBlocks - 1
+	bm[last/8] |= 1 << (7 - last%8)
 	bmOff := int(w.allocStart) * blockSize
 	copy(w.img[bmOff:bmOff+len(bm)], bm)
-	// 6. volume header + alternate volume header
+	// 6. volume header + alternate volume header (hdiutil stores the
+	// alternate header with attributes = 0)
 	vh := w.buildVolumeHeader(volumeName, bmBytes, bmBlocks, catStart, extBlock, attrBlock)
 	copy(w.img[vhOffset:vhOffset+512], vh)
+	alt := append([]byte(nil), vh...)
+	binary.BigEndian.PutUint32(alt[4:], 0)
 	off := len(w.img) - vhOffset
-	copy(w.img[off:off+512], vh)
+	copy(w.img[off:off+512], alt)
 	return nil
 }
 
@@ -244,11 +257,14 @@ func (w *Writer) buildCatalog(volumeName string) (uint32, error) {
 		off += len(b)
 	}
 	n := len(offs)
+	// The offset array grows DOWNWARD from the node end: record i's offset
+	// is stored at nodeSize-2*(i+1) and the free-space offset at
+	// nodeSize-2*(n+1) (TN1150; ascending storage makes fsck/mount_hfs fail
+	// with "Invalid node structure").
 	for i, o := range offs {
-		at := catNodeSize - 2*(n+1) + 2*i
-		binary.BigEndian.PutUint16(leaf[at:], o)
+		binary.BigEndian.PutUint16(leaf[catNodeSize-2*(i+1):], o)
 	}
-	binary.BigEndian.PutUint16(leaf[catNodeSize-2:], uint16(off)) // free-space start
+	binary.BigEndian.PutUint16(leaf[catNodeSize-2*(n+1):], uint16(off)) // free-space start
 	// node 1 (the leaf) physically sits one NODE (not one block) into the
 	// fork: a 32 KiB node spans 8 x 4 KiB blocks
 	leafBlock := start + catNodeSize/blockSize
@@ -278,14 +294,15 @@ func (w *Writer) buildCatalog(volumeName string) (uint32, error) {
 	hdr[50] = 0                                        // btreeType: kHFSBTreeType
 	hdr[51] = 0xCF                                     // keyCompareType: case folding
 	binary.BigEndian.PutUint32(hdr[52:], 0)            // attributes
+	hdr[52] = 0x6                                      // attributes: kBTBigKeysMask | kBTVariableIndexRecordsMask (matches hdiutil)
 	// header-node record offsets: 14 (BTHeaderRec), 120 (user data, 128
-	// bytes), 248 (map record, 256 bytes)
+	// bytes), 248 (map record, 256 bytes) — stored descending like all
+	// B-tree offset arrays
 	offs2 := []uint16{14, 120, 248}
 	for i, o := range offs2 {
-		at := catNodeSize - 2*(len(offs2)+1) + 2*i
-		binary.BigEndian.PutUint16(hdr[at:], o)
+		binary.BigEndian.PutUint16(hdr[catNodeSize-2*(i+1):], o)
 	}
-	binary.BigEndian.PutUint16(hdr[catNodeSize-2:], 504) // free-space start
+	binary.BigEndian.PutUint16(hdr[catNodeSize-2*(len(offs2)+1):], 504) // free-space start
 	// map record: node allocation bitmap, 1 bit per node, MSB first,
 	// 1 = in use. Both nodes (header + leaf) are used.
 	hdr[248] = 0xC0
@@ -487,7 +504,7 @@ func (w *Writer) buildVolumeHeader(name string, bmBytes, bmBlocks, catStart, ext
 	vh := make([]byte, 512)
 	binary.BigEndian.PutUint16(vh[0:], hfsSig)
 	binary.BigEndian.PutUint16(vh[2:], 4)          // version: pure HFS+
-	binary.BigEndian.PutUint32(vh[4:], 1)          // attributes: kHFSVolumeUnmountedMask
+	binary.BigEndian.PutUint32(vh[4:], 0x80000100) // attributes: 0x80000100 matches hdiutil's clean-unmount state (the unmounted bit is 0x100, not 0x1)
 	binary.BigEndian.PutUint32(vh[8:], 0x31302E30) // lastMountedVersion '10.0'
 	binary.BigEndian.PutUint32(vh[12:], 0)         // journalInfoBlock: none
 	binary.BigEndian.PutUint32(vh[16:], w.now)     // createDate
@@ -497,11 +514,13 @@ func (w *Writer) buildVolumeHeader(name string, bmBytes, bmBlocks, catStart, ext
 	binary.BigEndian.PutUint32(vh[36:], w.folderCount)
 	binary.BigEndian.PutUint32(vh[40:], blockSize)
 	binary.BigEndian.PutUint32(vh[44:], w.totalBlocks)
-	binary.BigEndian.PutUint32(vh[48:], w.totalBlocks-w.nextBlock) // freeBlocks
-	binary.BigEndian.PutUint32(vh[52:], w.nextBlock)               // nextAllocation
-	binary.BigEndian.PutUint32(vh[64:], w.nextCNID)                // nextCatalogID
-	binary.BigEndian.PutUint32(vh[68:], 1)                         // writeCount
-	binary.BigEndian.PutUint64(vh[72:], 1)                         // encodingsBitmap: MacRoman
+	binary.BigEndian.PutUint32(vh[48:], w.totalBlocks-w.nextBlock-1) // freeBlocks (minus the alternate VH block)
+	binary.BigEndian.PutUint32(vh[52:], w.nextBlock)                 // nextAllocation
+	binary.BigEndian.PutUint32(vh[56:], 65536)                       // rsrcClumpSize (matches hdiutil)
+	binary.BigEndian.PutUint32(vh[60:], 65536)                       // dataClumpSize
+	binary.BigEndian.PutUint32(vh[64:], w.nextCNID)                  // nextCatalogID
+	binary.BigEndian.PutUint32(vh[68:], 1)                           // writeCount
+	binary.BigEndian.PutUint64(vh[72:], 1)                           // encodingsBitmap: MacRoman
 	// fork data: logicalSize u64, clumpSize u32, totalBlocks u32, then
 	// 8 extent descriptors; fork structs are 80 bytes:
 	//   allocationFile 112, extentsFile 192, catalogFile 272,
@@ -522,7 +541,7 @@ func (w *Writer) buildVolumeHeader(name string, bmBytes, bmBlocks, catStart, ext
 
 // writeEmptyBTree writes a single header node for the extents/attributes
 // trees (no records, 4 KiB nodes).
-func (w *Writer) writeEmptyBTree(block uint32, maxKeyLen uint16) {
+func (w *Writer) writeEmptyBTree(block uint32, maxKeyLen uint16, attrMask uint32) {
 	hdr := make([]byte, smallNodeSize)
 	hdr[8] = 1 // header node
 	binary.BigEndian.PutUint16(hdr[10:], 3)
@@ -534,12 +553,14 @@ func (w *Writer) writeEmptyBTree(block uint32, maxKeyLen uint16) {
 	binary.BigEndian.PutUint32(hdr[36:], 1) // totalNodes
 	binary.BigEndian.PutUint32(hdr[40:], 0) // freeNodes
 	binary.BigEndian.PutUint32(hdr[46:], smallNodeSize)
+	// attributes mask matches hdiutil: extents tree 0x2 (variable index
+	// records), attributes tree 0x6 (big keys + variable index records)
+	binary.BigEndian.PutUint32(hdr[52:], attrMask)
 	offs3 := []uint16{14, 120, 248}
 	for i, o := range offs3 {
-		at := smallNodeSize - 2*(len(offs3)+1) + 2*i
-		binary.BigEndian.PutUint16(hdr[at:], o)
+		binary.BigEndian.PutUint16(hdr[smallNodeSize-2*(i+1):], o)
 	}
-	binary.BigEndian.PutUint16(hdr[smallNodeSize-2:], 504)
-	hdr[248] = 0x80 // map record: node 0 in use
+	binary.BigEndian.PutUint16(hdr[smallNodeSize-2*(len(offs3)+1):], 504) // free-space start
+	hdr[248] = 0x80                                                       // map record: node 0 in use
 	copy(w.img[int(block)*blockSize:int(block)*blockSize+smallNodeSize], hdr)
 }

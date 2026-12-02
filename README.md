@@ -91,15 +91,22 @@ dmgBytes, _ := dmg.Wrap(img, dmg.Options{VolumeName: "MyTool"}) // UDIF DMG
 
 Packages: `codesign` (Mach-O ad-hoc signing), `icns` (icon containers), `appbundle` (bundle assembly + in-memory file tree), `hfs` (HFS+ volume writer), `dmg` (UDIF wrapper), `plist` (XML + binary plist encoder, zero deps), `macho` (Mach-O parser).
 
+## Disk layout
+
+The DMG mirrors what modern `hdiutil` produces (verified against macOS 15): the HFS+ volume is wrapped in a **GPT partition map** — protective MBR, primary GPT, Apple_HFS partition, backup GPT — and the blkx table carries 8 entries (one per partition segment). A bare single-run blkx is rejected by diskimages with error -192, so the GPT structure is required, not cosmetic.
+
 ## Verification
 
 `go test ./...` builds a real darwin binary (cross-compiled on the fly), pushes it through the full pipeline, then re-parses the output **independently of the writers** (`internal/verify`):
 
-- koly trailer: all fields at their spec offsets (dataForkLength 32, xmlOffset 216, imageVariant 488, sectorCount **492**), both CRC32s recomputed
-- every zlib/raw run decompressed and the original HFS+ image reconstructed **byte-for-byte**
-- catalog B-tree: record sizes (248-byte file records, 88-byte folder records), thread-record types (3 = folder, 4 = file), unix mode bits (`0100755`/`040755`/`0120777`), fork structs at 112/192/272/352
+- koly trailer: all fields at their spec offsets (dataForkLength 32, xmlOffset 216, imageVariant 488, sectorCount **492**); resource-fork pointers zero (Apple's modern style)
+- every blkx entry's zlib/raw runs decompressed, per-entry CRC32 recomputed, and the **whole GPT-wrapped disk reconstructed sector-by-sector with full coverage**
+- GPT: protective MBR signature, primary + backup headers
+- catalog B-tree: record sizes (248-byte file records, 88-byte folder records), descending offset array, thread-record types (3 = folder, 4 = file), unix mode bits (`0100755`/`040755`/`0120777`), fork structs at 112/192/272/352
 - file content reconstructed through extent descriptors and compared to the input
 - code signature: SuperBlob/CodeDirectory structure, identifier, and every SHA-256 page hash recomputed over the final image
+
+Real-macOS smoke test (the formats were reverse-engineered field-by-field against `hdiutil` output on macOS 15): the produced DMG mounts via `hdiutil attach`, `fsck_hfs` walks the volume, `codesign -dvvv` parses the ad-hoc signature (CodeDirectory v0x20400, SHA-256), and the signed binary **executes directly from the mounted volume**.
 
 There is also `tools/verify_dmg.py`, a standalone Python verifier for any wintomac DMG:
 
@@ -112,7 +119,8 @@ python3 tools/verify_dmg.py dist/MyTool.dmg MyTool
 - The catalog B-tree uses a single 32 KiB leaf node: roughly **90–100 files** per DMG. More files return a clear error (no silent corruption); multi-leaf B-trees are the top roadmap item.
 - One contiguous extent per file (single descriptor) — fine for typical binaries; no extents-overflow spilling.
 - No APFS, no compression beyond zlib, no `.DS_Store` background-image dressing, no resource forks.
-- The `.app` bundle is ad-hoc signed. It launches on Apple Silicon; if you need notarization/Gatekeeper approval for distribution, that still requires Apple infrastructure.
+- `fsck_hfs` may report one cosmetic "volume header needs minor repair" item on read-only volumes; the volume mounts and reads fine.
+- The signature is ad-hoc with a CodeDirectory only (what the Apple-Silicon kernel requires). `codesign --verify` on the whole bundle additionally wants a `_CodeSignature/CodeResources` seal, and Gatekeeper notarization still requires Apple infrastructure.
 
 ## Credits
 

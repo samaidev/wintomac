@@ -30,11 +30,25 @@ func TestWrapAndVerify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dmg spec verification failed: %v", err)
 	}
-	if !bytes.Equal(info.Image, img) {
-		t.Fatalf("reconstructed image differs from input (%d vs %d bytes)", len(info.Image), len(img))
+	// the wrapped disk is GPT-partitioned: slice the Apple_HFS partition
+	// and compare against the input volume
+	first := info.HFSPartFirst * 512
+	size := info.HFSPartSectors * 512
+	if !bytes.Equal(info.Image[first:first+size], img) {
+		t.Fatalf("Apple_HFS partition (%d sectors at %d) differs from input volume", info.HFSPartSectors, info.HFSPartFirst)
 	}
-	if info.TotalSectors != uint64(len(img)/512) {
-		t.Errorf("sectorCount %d", info.TotalSectors)
+	if info.TotalSectors*512 != uint64(len(img))+74*512 {
+		t.Errorf("total disk %d sectors, want volume+74", info.TotalSectors)
+	}
+	// GPT pieces in place
+	if !bytes.HasPrefix(info.Image[512:], []byte("EFI PART")) {
+		t.Error("primary GPT header missing")
+	}
+	if !bytes.HasPrefix(info.Image[(info.TotalSectors-1)*512:], []byte("EFI PART")) {
+		t.Error("backup GPT header missing")
+	}
+	if info.Image[510] != 0x55 || info.Image[511] != 0xAA {
+		t.Error("MBR boot signature missing")
 	}
 }
 
@@ -53,7 +67,9 @@ func TestWrapLargeImage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(info.Image, img) {
+	first := info.HFSPartFirst * 512
+	size := info.HFSPartSectors * 512
+	if !bytes.Equal(info.Image[first:first+size], img) {
 		t.Fatal("large image roundtrip mismatch")
 	}
 }

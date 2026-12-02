@@ -119,8 +119,8 @@ func TestVolumeHeaderLayout(t *testing.T) {
 	if binary.BigEndian.Uint16(vh[0:]) != 0x482B {
 		t.Fatal("bad H+ signature")
 	}
-	if got := binary.BigEndian.Uint32(vh[4:]); got != 1 {
-		t.Errorf("VH attributes %d != 1 (unmounted)", got)
+	if got := binary.BigEndian.Uint32(vh[4:]); got != 0x80000100 {
+		t.Errorf("VH attributes %x != 80000100 (hdiutil clean-unmount)", got)
 	}
 	if got := binary.BigEndian.Uint32(vh[52:]); got == 0 {
 		t.Error("nextAllocation not set")
