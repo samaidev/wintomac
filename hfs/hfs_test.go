@@ -90,20 +90,32 @@ func TestBuildBadSize(t *testing.T) {
 	}
 }
 
-func TestTooManyFilesErrors(t *testing.T) {
-	// one leaf node holds roughly 100 entries; 300 files must fail loudly,
-	// not silently corrupt the volume
+func TestMultiLeafCatalog(t *testing.T) {
+	// one leaf node holds roughly 100 entries; 300 files now span multiple
+	// leaves plus index nodes — the tree must walk correctly end to end
 	kids := []appbundle.Tree{}
 	for i := 0; i < 300; i++ {
 		kids = append(kids, appbundle.File("f"+string(rune('a'+i/26))+string(rune('a'+i%26)), []byte("x")))
 	}
 	big := appbundle.Dir("big", kids...)
-	_, err := Build("big", &big, 64*1024*1024)
-	if err == nil {
-		t.Fatal("expected catalog-capacity error for 300 files")
+	img, err := Build("big", &big, 64*1024*1024)
+	if err != nil {
+		t.Fatalf("multi-leaf build failed: %v", err)
 	}
-	if !bytes.Contains([]byte(err.Error()), []byte("catalog leaf node full")) {
-		t.Errorf("error should mention catalog capacity, got: %v", err)
+	cat, err := verify.VerifyHFS(img)
+	if err != nil {
+		t.Fatalf("multi-leaf verification failed: %v", err)
+	}
+	if cat.FileCount != 300 {
+		t.Errorf("fileCount %d != 300", cat.FileCount)
+	}
+	// every file must resolve with its content through the tree
+	for i := 0; i < 300; i++ {
+		name := "f" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		f := cat.Files[name]
+		if f == nil || string(f.Data) != "x" {
+			t.Fatalf("file %s missing or wrong content in multi-leaf tree", name)
+		}
 	}
 }
 

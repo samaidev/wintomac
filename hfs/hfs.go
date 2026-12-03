@@ -182,7 +182,7 @@ func (w *Writer) layout(volumeName string) error {
 		}
 	}
 	// 3. catalog B-tree (header node + leaf)
-	catStart, err := w.buildCatalog(volumeName)
+	catStart, catNodes, err := w.buildCatalog(volumeName)
 	if err != nil {
 		return err
 	}
@@ -205,7 +205,7 @@ func (w *Writer) layout(volumeName string) error {
 	copy(w.img[bmOff:bmOff+len(bm)], bm)
 	// 6. volume header + alternate volume header (hdiutil stores the
 	// alternate header with attributes = 0)
-	vh := w.buildVolumeHeader(volumeName, bmBytes, bmBlocks, catStart, extBlock, attrBlock)
+	vh := w.buildVolumeHeader(volumeName, bmBytes, bmBlocks, catStart, catNodes, extBlock, attrBlock)
 	copy(w.img[vhOffset:vhOffset+512], vh)
 	alt := append([]byte(nil), vh...)
 	binary.BigEndian.PutUint32(alt[4:], 0)
@@ -214,9 +214,14 @@ func (w *Writer) layout(volumeName string) error {
 	return nil
 }
 
-// buildCatalog writes the catalog B-tree: header node (node 0) + one leaf
-// node (the root) holding all records sorted by catalog key order.
-func (w *Writer) buildCatalog(volumeName string) (uint32, error) {
+// buildCatalog writes the catalog B-tree per TN1150: a header node
+// (node 0), as many leaf nodes as the record count requires, chained
+// fLink/bLink, and index levels up to a single root. Node numbers are
+// RELATIVE to the fork start (header = 0). Each leaf holds as many records
+// as fit between byte 14 (upward records) and the descending offset array;
+// each index record is key || childNodeNum, and the last entry of an index
+// node is a bare child pointer (no key).
+func (w *Writer) buildCatalog(volumeName string) (uint32, uint32, error) {
 	start := w.nextBlock
 	type rec struct {
 		key  []byte
@@ -239,62 +244,190 @@ func (w *Writer) buildCatalog(volumeName string) (uint32, error) {
 	}
 	sort.Slice(recs, func(a, b int) bool { return keyLess(recs[a].key, recs[b].key) })
 
-	// pack into the leaf; every record offset must be even (they are: keys
-	// are even-length and all record structs are even-sized).
-	leaf := make([]byte, catNodeSize)
-	off := 14
-	var offs []uint16
-	for _, r := range recs {
-		b := append(r.key, r.data...)
-		if off+len(b) > catNodeSize-2*(len(recs)+1) {
-			return 0, fmt.Errorf(
-				"hfs: catalog leaf node full: %d entries need %d bytes, node holds %d "+
-					"(multi-leaf B-trees are not implemented; keep the DMG under ~90 files)",
-				len(recs), off+len(b), catNodeSize)
+	// pack records into leaf nodes
+	type leaf struct {
+		records [][]byte // each = key || data
+	}
+	var leaves []leaf
+	for i := 0; i < len(recs); {
+		var ln leaf
+		for i < len(recs) {
+			r := recs[i]
+			b := append(r.key, r.data...)
+			size := 14
+			for _, ex := range ln.records {
+				size += len(ex)
+			}
+			if size+len(b) > catNodeSize-2*(len(ln.records)+2) {
+				break
+			}
+			ln.records = append(ln.records, b)
+			i++
 		}
-		copy(leaf[off:off+len(b)], b)
-		offs = append(offs, uint16(off))
-		off += len(b)
+		if len(ln.records) == 0 {
+			return 0, 0, fmt.Errorf("hfs: catalog record %d too large for one node", i)
+		}
+		leaves = append(leaves, ln)
 	}
-	n := len(offs)
-	// The offset array grows DOWNWARD from the node end: record i's offset
-	// is stored at nodeSize-2*(i+1) and the free-space offset at
-	// nodeSize-2*(n+1) (TN1150; ascending storage makes fsck/mount_hfs fail
-	// with "Invalid node structure").
-	for i, o := range offs {
-		binary.BigEndian.PutUint16(leaf[catNodeSize-2*(i+1):], o)
+
+	nodesUsed := uint32(1) // header node = node 0
+
+	// emit leaf nodes, chained
+	leafNodeNums := make([]uint32, len(leaves))
+	for i := range leaves {
+		leafNodeNums[i] = nodesUsed
+		nodesUsed++
 	}
-	binary.BigEndian.PutUint16(leaf[catNodeSize-2*(n+1):], uint16(off)) // free-space start
-	// node 1 (the leaf) physically sits one NODE (not one block) into the
-	// fork: a 32 KiB node spans 8 x 4 KiB blocks
-	leafBlock := start + catNodeSize/blockSize
-	// leaf node descriptor: fLink/bLink 0, kind -1 (leaf), height 1
-	leaf[8] = 0xFF
-	leaf[9] = 1
-	binary.BigEndian.PutUint16(leaf[10:], uint16(n))
-	copy(w.img[int(leafBlock)*blockSize:int(leafBlock)*blockSize+catNodeSize], leaf)
+	writeLeaf := func(nodeNum uint32, records [][]byte, next uint32) {
+		blk := make([]byte, catNodeSize)
+		binary.BigEndian.PutUint32(blk[0:], next) // fLink
+		blk[8] = 0xFF                             // kind: leaf
+		blk[9] = 1                                // height: leaf level
+		binary.BigEndian.PutUint16(blk[10:], uint16(len(records)))
+		off := 14
+		var offs []uint16
+		for _, b := range records {
+			copy(blk[off:off+len(b)], b)
+			offs = append(offs, uint16(off))
+			off += len(b)
+		}
+		// descending offset array: record i at nodeSize-2*(i+1), free-space
+		// entry at nodeSize-2*(n+1)
+		for i, o := range offs {
+			binary.BigEndian.PutUint16(blk[catNodeSize-2*(i+1):], o)
+		}
+		binary.BigEndian.PutUint16(blk[catNodeSize-2*(len(offs)+1):], uint16(off))
+		block := start + nodeNum*(catNodeSize/blockSize)
+		copy(w.img[int(block)*blockSize:int(block)*blockSize+catNodeSize], blk)
+	}
+	for i := range leaves {
+		next := uint32(0)
+		if i < len(leaves)-1 {
+			next = leafNodeNums[i+1]
+		}
+		writeLeaf(leafNodeNums[i], leaves[i].records, next)
+		if i > 0 { // bLink = previous leaf
+			block := start + leafNodeNums[i]*(catNodeSize/blockSize)
+			binary.BigEndian.PutUint32(w.img[int(block)*blockSize+4:], leafNodeNums[i-1])
+		}
+	}
+	firstLeaf := uint32(0)
+	if len(leafNodeNums) > 0 {
+		firstLeaf = leafNodeNums[0]
+	}
+	lastLeaf := uint32(0)
+	if len(leafNodeNums) > 0 {
+		lastLeaf = leafNodeNums[len(leafNodeNums)-1]
+	}
+
+	// index levels (see idxEntry). Per TN1150 (and observed hdiutil output):
+	// every index record is key || childNodeNum, and ONE trailing child
+	// pointer follows the last record — the node's final child, which has
+	// no key record of its own. numRecords counts only the keyed records.
+	writeIndex := func(nodeNum uint32, entries []idxEntry, lastChild uint32, height uint16) {
+		blk := make([]byte, catNodeSize)
+		blk[8] = 0x00 // kind: index
+		blk[9] = byte(height)
+		binary.BigEndian.PutUint16(blk[10:], uint16(len(entries)))
+		off := 14
+		var offs []uint16
+		for _, e := range entries {
+			b := append(append([]byte(nil), e.key...), be32(e.child)...)
+			copy(blk[off:off+len(b)], b)
+			offs = append(offs, uint16(off))
+			off += len(b)
+		}
+		copy(blk[off:off+4], be32(lastChild)) // trailing child pointer
+		end := off + 4
+		for i, o := range offs {
+			binary.BigEndian.PutUint16(blk[catNodeSize-2*(i+1):], o)
+		}
+		binary.BigEndian.PutUint16(blk[catNodeSize-2*(len(offs)+1):], uint16(end)) // free-space start
+		block := start + nodeNum*(catNodeSize/blockSize)
+		copy(w.img[int(block)*blockSize:int(block)*blockSize+catNodeSize], blk)
+	}
+
+	treeDepth := uint16(1)
+	var root uint32
+	if len(leaves) == 1 {
+		root = leafNodeNums[0]
+	} else {
+		// index levels. Every level is a list of (key, child) pairs for
+		// children 0..n-1 plus ONE trailing child (the last). Each index
+		// node covers a slice of the pairs; the sibling following its last
+		// keyed child becomes its trailing pointer.
+		var keys [][]byte
+		var nums []uint32
+		for i := 0; i < len(leaves)-1; i++ {
+			keys = append(keys, firstKey(leaves[i].records))
+			nums = append(nums, leafNodeNums[i])
+		}
+		trailing := leafNodeNums[len(leafNodeNums)-1]
+		height := uint16(2)
+		for {
+			var groups [][]idxEntry
+			groupTrail := []uint32{}
+			nodeNums := []uint32{}
+			for i := 0; i < len(nums); {
+				var g []idxEntry
+				for i < len(nums) && len(g) < maxIndexEntriesPerNode {
+					g = append(g, idxEntry{key: keys[i], child: nums[i]})
+					i++
+				}
+				num := nodesUsed
+				nodesUsed++
+				nodeNums = append(nodeNums, num)
+				groups = append(groups, g)
+				// trailing pointer of this node = the child following its
+				// last keyed child: the next keyed child, or the level's
+				// trailing child when the group ends the level
+				if i < len(nums) {
+					groupTrail = append(groupTrail, nums[i])
+				} else {
+					groupTrail = append(groupTrail, trailing)
+				}
+			}
+			for ni, g := range groups {
+				writeIndex(nodeNums[ni], g, groupTrail[ni], height)
+			}
+			if len(nodeNums) == 1 {
+				root = nodeNums[0]
+				treeDepth = height
+				break
+			}
+			// next level up: the children are this level's index nodes; each
+			// contributes the key of its FIRST entry (its minimum routed
+			// key), except the last one which becomes the trailing child
+			keys = nil
+			nums = nodeNums[:len(nodeNums)-1]
+			for i := 0; i < len(nodeNums)-1; i++ {
+				keys = append(keys, groups[i][0].key)
+			}
+			trailing = nodeNums[len(nodeNums)-1]
+			height++
+			treeDepth = height
+		}
+	}
 
 	// header node (node 0)
 	hdr := make([]byte, catNodeSize)
 	hdr[8] = 1                              // kind = header node
 	binary.BigEndian.PutUint16(hdr[10:], 3) // numRecords: header, user data, map
 	// BTHeaderRec (offsets relative to node start, after the 14-byte node
-	// descriptor). Node numbers are RELATIVE to the fork start: header node
-	// = 0, leaf = 1.
-	binary.BigEndian.PutUint16(hdr[14:], 1)            // treeDepth
-	binary.BigEndian.PutUint32(hdr[16:], 1)            // rootNode (node 1)
-	binary.BigEndian.PutUint32(hdr[20:], uint32(n))    // leafRecords
-	binary.BigEndian.PutUint32(hdr[24:], 1)            // firstLeafNode
-	binary.BigEndian.PutUint32(hdr[28:], 1)            // lastLeafNode
-	binary.BigEndian.PutUint16(hdr[32:], catNodeSize)  // nodeSize
-	binary.BigEndian.PutUint16(hdr[34:], maxCatKeyLen) // maxKeyLength
-	binary.BigEndian.PutUint32(hdr[36:], 2)            // totalNodes
-	binary.BigEndian.PutUint32(hdr[40:], 0)            // freeNodes
-	binary.BigEndian.PutUint32(hdr[46:], catNodeSize)  // clumpSize
-	hdr[50] = 0                                        // btreeType: kHFSBTreeType
-	hdr[51] = 0xCF                                     // keyCompareType: case folding
-	binary.BigEndian.PutUint32(hdr[52:], 0)            // attributes
-	hdr[52] = 0x6                                      // attributes: kBTBigKeysMask | kBTVariableIndexRecordsMask (matches hdiutil)
+	// descriptor). Node numbers are RELATIVE to the fork start.
+	binary.BigEndian.PutUint16(hdr[14:], treeDepth)         // treeDepth
+	binary.BigEndian.PutUint32(hdr[16:], root)              // rootNode
+	binary.BigEndian.PutUint32(hdr[20:], uint32(len(recs))) // leafRecords
+	binary.BigEndian.PutUint32(hdr[24:], firstLeaf)         // firstLeafNode
+	binary.BigEndian.PutUint32(hdr[28:], lastLeaf)          // lastLeafNode
+	binary.BigEndian.PutUint16(hdr[32:], catNodeSize)       // nodeSize
+	binary.BigEndian.PutUint16(hdr[34:], maxCatKeyLen)      // maxKeyLength
+	binary.BigEndian.PutUint32(hdr[36:], nodesUsed)         // totalNodes
+	binary.BigEndian.PutUint32(hdr[40:], 0)                 // freeNodes
+	binary.BigEndian.PutUint32(hdr[46:], catNodeSize)       // clumpSize
+	hdr[50] = 0                                             // btreeType: kHFSBTreeType
+	hdr[51] = 0xCF                                          // keyCompareType: case folding
+	hdr[52] = 0x6                                           // attributes: kBTBigKeysMask | kBTVariableIndexRecordsMask
 	// header-node record offsets: 14 (BTHeaderRec), 120 (user data, 128
 	// bytes), 248 (map record, 256 bytes) — stored descending like all
 	// B-tree offset arrays
@@ -304,11 +437,48 @@ func (w *Writer) buildCatalog(volumeName string) (uint32, error) {
 	}
 	binary.BigEndian.PutUint16(hdr[catNodeSize-2*(len(offs2)+1):], 504) // free-space start
 	// map record: node allocation bitmap, 1 bit per node, MSB first,
-	// 1 = in use. Both nodes (header + leaf) are used.
-	hdr[248] = 0xC0
+	// 1 = in use.
+	for n := uint32(0); n < nodesUsed; n++ {
+		hdr[248+n/8] |= 1 << (7 - n%8)
+	}
 	copy(w.img[int(start)*blockSize:int(start)*blockSize+catNodeSize], hdr)
-	w.nextBlock = start + 2*(catNodeSize/blockSize)
-	return start, nil
+	w.nextBlock = start + nodesUsed*(catNodeSize/blockSize)
+	return start, nodesUsed, nil
+}
+
+const maxIndexEntriesPerNode = 200
+
+// idxEntry is one entry of an index node: the child pointer plus the key
+// that routes to it (nil for the last child of a node).
+type idxEntry struct {
+	key   []byte
+	child uint32
+}
+
+func be32(v uint32) []byte {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], v)
+	return b[:]
+}
+
+// firstKey returns the key bytes (with its length field) of a leaf's first
+// record.
+func firstKey(records [][]byte) []byte {
+	if len(records) == 0 {
+		return nil
+	}
+	keyLen := int(binary.BigEndian.Uint16(records[0]))
+	return records[0][:2+keyLen]
+}
+
+// firstKeyOfGroup returns the first non-nil key of an index group.
+func firstKeyOfGroup(entries []idxEntry) []byte {
+	for _, e := range entries {
+		if e.key != nil {
+			return e.key
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------- key/record encoders
@@ -500,7 +670,7 @@ func hfsKeyLess(a, b string) bool { return foldLess(a, b) }
 
 // ---------------------------------------------------------------- volume header
 
-func (w *Writer) buildVolumeHeader(name string, bmBytes, bmBlocks, catStart, extBlock, attrBlock uint32) []byte {
+func (w *Writer) buildVolumeHeader(name string, bmBytes, bmBlocks, catStart, catNodes, extBlock, attrBlock uint32) []byte {
 	vh := make([]byte, 512)
 	binary.BigEndian.PutUint16(vh[0:], hfsSig)
 	binary.BigEndian.PutUint16(vh[2:], 4)          // version: pure HFS+
@@ -531,10 +701,10 @@ func (w *Writer) buildVolumeHeader(name string, bmBytes, bmBlocks, catStart, ext
 		binary.BigEndian.PutUint32(vh[off+16:], start)
 		binary.BigEndian.PutUint32(vh[off+20:], totalBlocks)
 	}
-	putFork(112, uint64(bmBytes), bmBlocks, w.allocStart)          // allocationFile
-	putFork(192, smallNodeSize, 1, extBlock)                       // extentsFile
-	putFork(272, 2*catNodeSize, 2*catNodeSize/blockSize, catStart) // catalogFile
-	putFork(352, smallNodeSize, 1, attrBlock)                      // attributesFile
+	putFork(112, uint64(bmBytes), bmBlocks, w.allocStart)                                  // allocationFile
+	putFork(192, smallNodeSize, 1, extBlock)                                               // extentsFile
+	putFork(272, uint64(catNodes)*catNodeSize, catNodes*(catNodeSize/blockSize), catStart) // catalogFile
+	putFork(352, smallNodeSize, 1, attrBlock)                                              // attributesFile
 	_ = name
 	return vh
 }

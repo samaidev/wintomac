@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/samaidev/wintomac/codesign"
 	"github.com/samaidev/wintomac/plist"
 )
 
@@ -104,4 +105,64 @@ func Build(s Spec) (*Tree, error) {
 	root := Dir(s.Name+".app", contents)
 	root.ModTime = now
 	return &root, nil
+}
+
+// BuildSigned assembles the bundle AND signs it as a proper bundle: the
+// executable gets the ad-hoc signature with the CodeDirectory special
+// slots filled (slot 1 = this Info.plist, slot 2 = empty requirements,
+// slot 3 = generated CodeResources), and the tree gains
+// Contents/_CodeSignature/CodeResources. The executable must be the
+// unsigned (or placeholder-signed) darwin Mach-O.
+func BuildSigned(s Spec, sign func(executable []byte, slots codesign.SpecialSlots) ([]byte, error)) (*Tree, error) {
+	// stage 1: assemble with the raw executable to get Info.plist bytes
+	tree, err := Build(s)
+	if err != nil {
+		return nil, err
+	}
+	var infoPlist []byte
+	var res *Tree
+	contents := &tree.Children[0]
+	for i := range contents.Children {
+		n := &contents.Children[i]
+		if n.Name == "Info.plist" {
+			infoPlist = n.Data
+		}
+		if n.Name == "Resources" {
+			res = n
+		}
+	}
+	// stage 2: CodeResources over Contents/Resources
+	cr, err := CodeResources(res)
+	if err != nil {
+		return nil, err
+	}
+	// stage 3: sign the executable with the bundle slots
+	signed, err := sign(s.ExecutableBytes, codesign.SpecialSlots{
+		InfoPlist:     infoPlist,
+		Requirements:  Requirements(),
+		CodeResources: cr,
+	})
+	if err != nil {
+		return nil, err
+	}
+	// stage 4: rebuild the tree with the signed executable + _CodeSignature
+	s.ExecutableBytes = signed
+	tree, err = Build(s)
+	if err != nil {
+		return nil, err
+	}
+	contents = &tree.Children[0]
+	for i := range contents.Children {
+		n := &contents.Children[i]
+		if n.Name == "MacOS" {
+			n.Children[0].Data = signed
+		}
+		if n.Name == "Resources" && res != nil && len(res.Children) > 0 {
+			n.Children = res.Children
+		}
+	}
+	// insert _CodeSignature AFTER Resources (Apple's bundle layout order:
+	// Info.plist, MacOS, Resources, _CodeSignature)
+	contents.Children = append(contents.Children, Dir("_CodeSignature", File("CodeResources", cr)))
+	return tree, nil
 }

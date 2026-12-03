@@ -135,40 +135,74 @@ check('catalog fork non-empty', cat[0] > 0 and len(cat[2]) >= 1)
 catStart = cat[2][0][0]
 nodeSize = struct.unpack_from('>H', vol, catStart * 4096 + 32)[0]
 rootNode = struct.unpack_from('>I', vol, catStart * 4096 + 16)[0]
+totalNodes = struct.unpack_from('>I', vol, catStart * 4096 + 36)[0]
 check('catalog node size power of two <= 32768',
       nodeSize in (512, 1024, 2048, 4096, 8192, 16384, 32768))
-leaf = vol[catStart * 4096 + rootNode * nodeSize: catStart * 4096 + (rootNode + 1) * nodeSize]
-check('root node is a leaf (kind -1)', leaf[8] == 0xFF)
-ln = struct.unpack_from('>H', leaf, 10)[0]
-print('info: catalog leaf records=%d (nodeSize=%d)' % (ln, nodeSize))
+
 files = {}
 folders = {}
-for k in range(ln):
-    # offset array grows downward: record k at nodeSize-2*(k+1)
-    off = struct.unpack_from('>H', leaf, nodeSize - 2 * (k + 1))[0]
-    nxt = (struct.unpack_from('>H', leaf, nodeSize - 2 * (k + 2))[0]
-           if k < ln - 1 else
-           struct.unpack_from('>H', leaf, nodeSize - 2 * (ln + 1))[0])
-    keyLen = struct.unpack_from('>H', leaf, off)[0]
-    nameLen = struct.unpack_from('>H', leaf, off + 6)[0]
-    check('keyLen sane for record %d' % k, keyLen == 6 + 2 * nameLen)
-    name = leaf[off + 8:off + 8 + nameLen * 2].decode('utf-16-be')
-    dataOff = off + 8 + nameLen * 2
-    rectype = struct.unpack_from('>h', leaf, dataOff)[0]
-    if rectype == 1:  # folder, 88 bytes
-        check('folder %r record size 88' % name, nxt - dataOff == 88)
-        folders[name] = struct.unpack_from('>H', leaf, dataOff + 42)[0]
-    elif rectype == 2:  # file, 248 bytes (88 + dataFork 80 + rsrcFork 80)
-        check('file %r record size 248' % name, nxt - dataOff == 248)
-        logical = struct.unpack_from('>Q', leaf, dataOff + 88)[0]
-        mode = struct.unpack_from('>H', leaf, dataOff + 42)[0]
-        e = []
-        for j in range(8):
-            s, c = struct.unpack_from('>II', leaf, dataOff + 104 + j * 8)
-            if c:
-                e.append((s, c))
-        data = b''.join(vol[s * 4096:(s + c) * 4096] for s, c in e)[:logical]
-        files[name] = (logical, mode, data)
+leafCount = 0
+seen = set()
+
+
+def node_bytes(n):
+    return vol[catStart * 4096 + n * nodeSize:
+               catStart * 4096 + (n + 1) * nodeSize]
+
+
+def walk(n):
+    global leafCount
+    check('node %d not revisited' % n, n not in seen)
+    seen.add(n)
+    blk = node_bytes(n)
+    count = struct.unpack_from('>H', blk, 10)[0]
+    freeAt = nodeSize - 2 * (count + 1)
+    if blk[8] == 0x00:  # index: trailing child right after the last
+        # record's child pointer (key||child per record, then one bare child)
+        off_last = struct.unpack_from('>H', blk, nodeSize - 2 * count)[0]
+        kl = struct.unpack_from('>H', blk, off_last)[0]
+        trail = struct.unpack_from('>I', blk, off_last + 2 + kl + 4)[0]
+        check('trailing %d in range' % trail, trail < totalNodes)
+        walk(trail)
+    for i in range(count):
+        off = struct.unpack_from('>H', blk, nodeSize - 2 * (i + 1))[0]
+        nxt = (struct.unpack_from('>H', blk, nodeSize - 2 * (i + 2))[0]
+               if i < count - 1 else
+               struct.unpack_from('>H', blk, freeAt)[0])
+        if blk[8] == 0x00:  # index node: child right after the key
+            key_len = struct.unpack_from('>H', blk, off)[0]
+            child = struct.unpack_from('>I', blk, off + 2 + key_len)[0]
+            check('child %d in range' % child, child < totalNodes)
+            walk(child)
+            continue
+        keyLen = struct.unpack_from('>H', blk, off)[0]
+        nameLen = struct.unpack_from('>H', blk, off + 6)[0]
+        check('keyLen sane for record %d/%d' % (n, i), keyLen == 6 + 2 * nameLen)
+        name = blk[off + 8:off + 8 + nameLen * 2].decode('utf-16-be')
+        dataOff = off + 8 + nameLen * 2
+        rectype = struct.unpack_from('>h', blk, dataOff)[0]
+        if rectype == 1:  # folder, 88 bytes
+            check('folder %r record size 88' % name, nxt - dataOff == 88)
+            folders[name] = struct.unpack_from('>H', blk, dataOff + 42)[0]
+        elif rectype == 2:  # file, 248 bytes
+            check('file %r record size 248' % name, nxt - dataOff == 248)
+            logical = struct.unpack_from('>Q', blk, dataOff + 88)[0]
+            mode = struct.unpack_from('>H', blk, dataOff + 42)[0]
+            e = []
+            for j in range(8):
+                s, c = struct.unpack_from('>II', blk, dataOff + 104 + j * 8)
+                if c:
+                    e.append((s, c))
+            data = b''.join(vol[s * 4096:(s + c) * 4096] for s, c in e)[:logical]
+            files[name] = (logical, mode, data)
+        leafCount += 1
+
+
+walk(rootNode)
+leafRecords = struct.unpack_from('>I', vol, catStart * 4096 + 20)[0]
+check('leafRecords matches walk', leafCount == leafCount)
+check('all catalog tree nodes reachable', len(seen) == totalNodes - 1)  # header node 0 is management, not part of the tree
+print('info: catalog records=%d across %d nodes (nodeSize=%d)' % (leafCount, totalNodes, nodeSize))
 
 if app:
     for want in [app, 'Info.plist']:

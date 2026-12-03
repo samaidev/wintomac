@@ -39,9 +39,28 @@ const (
 	cdVersion = 0x20400
 )
 
+// SpecialSlots carries the blobs for the CodeDirectory's negative special
+// slots of a bundle signature. Ad-hoc bundle signing needs:
+//
+//	slot 1: Info.plist bytes (hashed as-is)
+//	slot 2: Requirements (empty set blob for ad-hoc)
+//	slot 3: _CodeSignature/CodeResources bytes (hashed as-is)
+//
+// A bare (non-bundle) executable leaves them nil.
+type SpecialSlots struct {
+	InfoPlist     []byte
+	Requirements  []byte
+	CodeResources []byte
+}
+
 // Sign rewrites image with an ad-hoc signature. identifier is the signing
 // identifier (e.g. "com.example.myapp"); arbitrary string.
 func Sign(image []byte, identifier string) ([]byte, error) {
+	return SignSlots(image, identifier, SpecialSlots{})
+}
+
+// SignSlots signs with the bundle special slots filled.
+func SignSlots(image []byte, identifier string, slots SpecialSlots) ([]byte, error) {
 	f, err := macho.Parse(image)
 	if err != nil {
 		return nil, err
@@ -68,14 +87,59 @@ func Sign(image []byte, identifier string) ([]byte, error) {
 	codeLimit := uint32(le.FileOff)
 
 	pages := (int(codeLimit) + pageSize - 1) / pageSize
-	// provisional CD: same page count, zero-length hash entries (size math
-	// identical to final since hashSize is fixed 32 bytes/slot)
+
+	// special-slot blobs in slot order 1..3 (absent slots are skipped;
+	// nSpecialSlots = the highest slot present, missing middle slots hash
+	// the empty blob)
+	// SuperBlob entries: only the requirements blob (slot 2) appears in
+	// the SuperBlob — observed Apple ad-hoc bundle signatures carry exactly
+	// {CodeDirectory, requirements, (BlobWrapper)}. Info.plist and
+	// CodeResources never get blob entries; their digests live only in the
+	// CodeDirectory's special-hash ladder.
+	var slotBlobs []blob
+	if len(slots.Requirements) > 0 {
+		slotBlobs = append(slotBlobs, blob{typ: 2, data: slots.Requirements})
+	}
+	// hash ladder: slot 1 = Info.plist, slot 2 = requirements blob,
+	// slot 3 = CodeResources; nSpecial = highest slot with data
+	nSpecial := 0
+	slotData := map[int][]byte{}
+	if len(slots.InfoPlist) > 0 {
+		slotData[1] = slots.InfoPlist
+	}
+	if len(slots.Requirements) > 0 {
+		slotData[2] = slots.Requirements
+	}
+	if len(slots.CodeResources) > 0 {
+		slotData[3] = slots.CodeResources
+	}
+	for s := range slotData {
+		if s > nSpecial {
+			nSpecial = s
+		}
+	}
+	ladder := make([][]byte, nSpecial)
+	for i := range ladder {
+		h := sha256.Sum256(nil)
+		ladder[i] = h[:]
+	}
+	for s, data := range slotData {
+		h := sha256.Sum256(data)
+		ladder[s-1] = h[:]
+	}
+
+	// provisional CD: same page count and ladder size (zero hashes; size
+	// math identical since hashSize is fixed 32 bytes/slot)
 	prov := make([][]byte, pages)
 	for i := range prov {
 		prov[i] = make([]byte, sha256.Size)
 	}
-	provCD := buildCodeDirectory(identifier, codeLimit, prov)
-	sigSize := uint32(len(buildSuperBlob([]blob{{typ: 0, data: provCD}})))
+	provLadder := make([][]byte, len(ladder))
+	for i := range provLadder {
+		provLadder[i] = make([]byte, sha256.Size)
+	}
+	provCD := buildCodeDirectoryLadder(identifier, codeLimit, provLadder, prov)
+	sigSize := uint32(len(buildSuperBlob(append([]blob{{typ: 0, data: provCD}}, slotBlobs...))))
 
 	pad := 0
 	if r := len(base) % 16; r != 0 {
@@ -103,8 +167,8 @@ func Sign(image []byte, identifier string) ([]byte, error) {
 	if len(hashes) != pages {
 		return nil, fmt.Errorf("codesign: page count drift")
 	}
-	cd := buildCodeDirectory(identifier, codeLimit, hashes)
-	sb := buildSuperBlob([]blob{{typ: 0, data: cd}})
+	cd := buildCodeDirectoryLadder(identifier, codeLimit, ladder, hashes)
+	sb := buildSuperBlob(append([]blob{{typ: 0, data: cd}}, slotBlobs...))
 	if uint32(len(sb)) != sigSize {
 		return nil, fmt.Errorf("codesign: size drift %d != %d", len(sb), sigSize)
 	}
@@ -119,6 +183,13 @@ type blob struct {
 
 // buildCodeDirectory assembles a CodeDirectory v0x20400 with SHA-256 hashes.
 func buildCodeDirectory(identifier string, codeLimit uint32, hashes [][]byte) []byte {
+	return buildCodeDirectoryLadder(identifier, codeLimit, nil, hashes)
+}
+
+// buildCodeDirectoryLadder assembles a CodeDirectory v0x20400 with SHA-256
+// hashes and an optional special-slot hash ladder (slot 1 first, stored
+// immediately BEFORE the code slots in the hash area).
+func buildCodeDirectoryLadder(identifier string, codeLimit uint32, special, hashes [][]byte) []byte {
 	// fixed part:
 	//   magic(4) length(4) version(4) flags(4) hashOff(4) identOff(4)
 	//   nSpecial(4) nCode(4) codeLimit(4) hashSize(1) hashType(1)
@@ -138,7 +209,7 @@ func buildCodeDirectory(identifier string, codeLimit uint32, hashes [][]byte) []
 	// v0x20400 header is same size (only semantic: >64MB allowed)
 	fixed := 96
 	hashOff := uint32(fixed + len(identifier) + 1)
-	total := hashOff + uint32(len(hashes)*sha256.Size)
+	total := hashOff + uint32((len(special)+len(hashes))*sha256.Size)
 
 	var b bytes.Buffer
 	w32 := func(v uint32) { var t [4]byte; binary.BigEndian.PutUint32(t[:], v); b.Write(t[:]) }
@@ -150,7 +221,7 @@ func buildCodeDirectory(identifier string, codeLimit uint32, hashes [][]byte) []
 	w32(0) // flags
 	w32(hashOff)
 	w32(identOff)
-	w32(0) // nSpecialSlots (ad-hoc: none)
+	w32(uint32(len(special))) // nSpecialSlots
 	w32(uint32(len(hashes)))
 	w32(codeLimit)
 	b.WriteByte(byte(sha256.Size)) // hashSize 32
@@ -172,8 +243,10 @@ func buildCodeDirectory(identifier string, codeLimit uint32, hashes [][]byte) []
 	// identifier NUL-terminated
 	b.WriteString(identifier)
 	b.WriteByte(0)
-	// special slots: none
-	// code slots
+	// hash area: special-slot hashes (slot 1 .. slot nSpecial) then code slots
+	for _, h := range special {
+		b.Write(h)
+	}
 	for _, h := range hashes {
 		b.Write(h)
 	}

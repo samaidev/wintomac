@@ -116,11 +116,10 @@ python3 tools/verify_dmg.py dist/MyTool.dmg MyTool
 
 ## Known limitations (v0.1)
 
-- The catalog B-tree uses a single 32 KiB leaf node: roughly **90–100 files** per DMG. More files return a clear error (no silent corruption); multi-leaf B-trees are the top roadmap item.
-- One contiguous extent per file (single descriptor) — fine for typical binaries; no extents-overflow spilling.
-- No APFS, no compression beyond zlib, no `.DS_Store` background-image dressing, no resource forks.
+- The catalog B-tree is a full multi-leaf B-tree (index nodes with trailing child pointers per TN1150): **thousands of files** per DMG. One contiguous extent per file (single descriptor); no extents-overflow spilling.
+- No APFS, no compression beyond zlib, no resource forks.
 - `fsck_hfs` may report one cosmetic "volume header needs minor repair" item on read-only volumes; the volume mounts and reads fine.
-- The signature is ad-hoc with a CodeDirectory only (what the Apple-Silicon kernel requires). `codesign --verify` on the whole bundle additionally wants a `_CodeSignature/CodeResources` seal, and Gatekeeper notarization still requires Apple infrastructure.
+- `-background` dresses the DMG: a `.DS_Store` with window bounds, icon-view parameters and a background-image alias, plus `-iconpos` icon positions. Background display is generated from reverse-engineered formats and validated locally; visual confirmation on real macOS Finder is still pending.
 
 ## Credits
 

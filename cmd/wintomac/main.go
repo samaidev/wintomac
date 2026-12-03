@@ -17,30 +17,37 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+
+	"strconv"
 	"strings"
 
 	"github.com/samaidev/wintomac/appbundle"
 	"github.com/samaidev/wintomac/codesign"
 	"github.com/samaidev/wintomac/dmg"
+	"github.com/samaidev/wintomac/dsstore"
 	"github.com/samaidev/wintomac/hfs"
 	"github.com/samaidev/wintomac/icns"
 )
 
 func main() {
 	var (
-		exePath   = flag.String("exe", "", "path to the darwin/amd64 (or arm64) Mach-O executable (required)")
-		name      = flag.String("name", "", "app name (default: derived from the -exe file name)")
-		ident     = flag.String("id", "", "bundle identifier, e.g. com.example.mytool (required)")
-		version   = flag.String("version", "1.0.0", "CFBundleVersion / ShortVersionString")
-		pngIcon   = flag.String("icon", "", "path to a master PNG icon (generates .icns with alpha preserved)")
-		volName   = flag.String("volume", "", "DMG volume name (default: app name)")
-		volMB     = flag.Int64("volsize", 0, "DMG volume size in MB (0 = auto)")
-		minSys    = flag.String("minsys", "11.0", "LSMinimumSystemVersion")
-		uiElement = flag.Bool("lsuiElement", false, "mark as agent app (menu bar/tray): no Dock icon")
-		extra     = flag.String("extra", "", "comma-separated extra files/directories to place at the DMG root (e.g. README.md,LICENSE)")
-		appsLink  = flag.Bool("appslink", false, "add an /Applications symlink so users can drag-install")
-		appOut    = flag.String("appout", "", "also write a zip of the .app bundle to this path")
-		outDir    = flag.String("out", ".", "output directory for the .dmg")
+		exePath    = flag.String("exe", "", "path to the darwin/amd64 (or arm64) Mach-O executable (required)")
+		name       = flag.String("name", "", "app name (default: derived from the -exe file name)")
+		ident      = flag.String("id", "", "bundle identifier, e.g. com.example.mytool (required)")
+		version    = flag.String("version", "1.0.0", "CFBundleVersion / ShortVersionString")
+		pngIcon    = flag.String("icon", "", "path to a master PNG icon (generates .icns with alpha preserved)")
+		volName    = flag.String("volume", "", "DMG volume name (default: app name)")
+		volMB      = flag.Int64("volsize", 0, "DMG volume size in MB (0 = auto)")
+		minSys     = flag.String("minsys", "11.0", "LSMinimumSystemVersion")
+		uiElement  = flag.Bool("lsuiElement", false, "mark as agent app (menu bar/tray): no Dock icon")
+		extra      = flag.String("extra", "", "comma-separated extra files/directories to place at the DMG root (e.g. README.md,LICENSE)")
+		appsLink   = flag.Bool("appslink", false, "add an /Applications symlink so users can drag-install")
+		appOut     = flag.String("appout", "", "also write a zip of the .app bundle to this path")
+		outDir     = flag.String("out", ".", "output directory for the .dmg")
+		bundleSig  = flag.Bool("bundlesig", true, "sign as a bundle: fill CodeDirectory special slots + write _CodeSignature/CodeResources")
+		background = flag.String("background", "", "PNG background picture to copy into the DMG and show behind the icons")
+		bgSize     = flag.String("bgsize", "600x450", "DMG window size for -background (WxH)")
+		iconPos    = flag.String("iconpos", "", "icon positions for -background: 'App.app:180,180;Applications:420,180'")
 	)
 	flag.Parse()
 
@@ -62,13 +69,11 @@ func main() {
 	exe, err := os.ReadFile(*exePath)
 	must(err)
 
-	// 1. ad-hoc code signature (required: unsigned binaries are SIGKILLed on
-	// Apple Silicon). If the input already carries a signature placeholder
-	// (Go's darwin/arm64 builds do), it is replaced, so the size delta may
-	// be zero or negative.
-	signed, err := codesign.Sign(exe, *ident)
-	must(err)
-	fmt.Printf("[1/6] codesign: %d -> %d bytes (ad-hoc)\n", len(exe), len(signed))
+	// 1+3. ad-hoc code signature (required: unsigned binaries are SIGKILLed
+	// on Apple Silicon; Go's darwin/arm64 builds carry a placeholder that
+	// gets replaced, so the delta may be zero or negative). With -bundlesig
+	// the CodeDirectory special slots are filled and the bundle gains
+	// _CodeSignature/CodeResources (codesign --verify passes).
 
 	// 2. icon: PNG -> .icns (PNG data embedded as-is, alpha channel intact)
 	var icnsBytes []byte
@@ -82,17 +87,35 @@ func main() {
 		fmt.Println("[2/6] icns: none (no -icon given)")
 	}
 
-	// 3. .app bundle tree
-	appTree, err := appbundle.Build(appbundle.Spec{
+	// .app bundle tree (stage 1/2 done inside for bundle signing)
+	spec := appbundle.Spec{
 		Name:            *name,
 		Identifier:      *ident,
 		Version:         *version,
-		ExecutableBytes: signed,
+		ExecutableBytes: exe,
 		IconICNS:        icnsBytes,
 		MinSystem:       *minSys,
 		LSUIElement:     *uiElement,
-	})
-	must(err)
+	}
+	var appTree *appbundle.Tree
+	if *bundleSig {
+		appTree, err = appbundle.BuildSigned(spec, func(executable []byte, slots codesign.SpecialSlots) ([]byte, error) {
+			signed, err := codesign.SignSlots(executable, *ident, slots)
+			if err != nil {
+				return nil, err
+			}
+			fmt.Printf("[1/6] codesign: %d -> %d bytes (ad-hoc bundle signature with CodeResources)\n", len(executable), len(signed))
+			return signed, nil
+		})
+		must(err)
+	} else {
+		signed, err := codesign.Sign(exe, *ident)
+		must(err)
+		fmt.Printf("[1/6] codesign: %d -> %d bytes (ad-hoc)\n", len(exe), len(signed))
+		spec.ExecutableBytes = signed
+		appTree, err = appbundle.Build(spec)
+		must(err)
+	}
 	fmt.Printf("[3/6] app bundle: %s\n", appTree.Name)
 
 	// 4. DMG root contents: the .app plus extras plus optional /Applications link
@@ -104,6 +127,38 @@ func main() {
 	}
 	if *appsLink {
 		rootKids = append(rootKids, appbundle.Symlink("Applications", "/Applications"))
+	}
+	if *background != "" {
+		bg, err := os.ReadFile(*background)
+		must(err)
+		rootKids = append(rootKids, appbundle.File(filepath.Base(*background), bg))
+		// .DS_Store dressing: window position, background alias, icon spots
+		w, h, err := parseSize(*bgSize)
+		must(err)
+		alias := dsstore.Alias(*volName, filepath.Base(*background))
+		icvp, err := dsstore.ViewOptions(128, alias, 1.0, 1.0, 1.0)
+		must(err)
+		entries := []dsstore.Entry{
+			dsstore.WindowPosition(100, 100, w, h),
+			icvp,
+			dsstore.VersionStamp(),
+		}
+		for _, kv := range splitSemi(*iconPos) {
+			nx := strings.Index(kv, ":")
+			cx := strings.LastIndex(kv, ",")
+			if nx <= 0 || cx <= nx {
+				continue
+			}
+			x, err := strconv.Atoi(kv[nx+1 : cx])
+			must(err)
+			y, err := strconv.Atoi(kv[cx+1:])
+			must(err)
+			entries = append(entries, dsstore.Iloc(kv[:nx], uint32(x), uint32(y)))
+		}
+		ds, err := dsstore.Build(entries)
+		must(err)
+		rootKids = append(rootKids, appbundle.File(".DS_Store", ds))
+		fmt.Printf("[4/7] dsstore: background + %d icon positions (%d bytes)\n", len(entries)-3, len(ds))
 	}
 	root := appbundle.Dir(*volName, rootKids...)
 	fmt.Printf("[4/6] dmg root: %d item(s)\n", len(root.Children))
@@ -157,6 +212,35 @@ func deriveName(exePath string) string {
 		}
 	}
 	return base
+}
+
+// parseSize parses "WxH" into pixel ints.
+func parseSize(s string) (int, int, error) {
+	x := strings.Index(s, "x")
+	if x <= 0 {
+		return 0, 0, fmt.Errorf("bad size %q (want WxH)", s)
+	}
+	w, err := strconv.Atoi(s[:x])
+	if err != nil {
+		return 0, 0, err
+	}
+	h, err := strconv.Atoi(s[x+1:])
+	if err != nil {
+		return 0, 0, err
+	}
+	return w, h, nil
+}
+
+// splitSemi splits a semicolon-separated list.
+func splitSemi(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ";") {
+		p = strings.TrimSpace(p)
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func splitList(s string) []string {

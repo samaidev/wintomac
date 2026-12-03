@@ -467,22 +467,14 @@ func VerifyHFS(img []byte) (*Catalog, error) {
 	depth := binary.BigEndian.Uint16(img[catOff+14:])
 	leafRecords := binary.BigEndian.Uint32(img[catOff+20:])
 	totalNodes := binary.BigEndian.Uint32(img[catOff+36:])
-	if depth != 1 {
-		return nil, fmt.Errorf("verify/hfs: catalog depth %d != 1 (single leaf expected)", depth)
+	if depth == 0 {
+		return nil, fmt.Errorf("verify/hfs: catalog depth 0")
 	}
 	if rootNode == 0 || rootNode >= totalNodes {
 		return nil, fmt.Errorf("verify/hfs: rootNode %d outside %d nodes", rootNode, totalNodes)
 	}
-	if uint64(catBlocks)*blockSz < uint64(rootNode+1)*uint64(nodeSize) {
-		return nil, fmt.Errorf("verify/hfs: catalog fork %d blocks smaller than B-tree nodes", catBlocks)
-	}
-	leaf := img[catOff+int(rootNode)*nodeSize : catOff+(int(rootNode)+1)*nodeSize]
-	if leaf[8] != 0xFF {
-		return nil, fmt.Errorf("verify/hfs: root node kind %d != -1 (leaf)", leaf[8])
-	}
-	n := int(binary.BigEndian.Uint16(leaf[10:]))
-	if int(leafRecords) != n {
-		return nil, fmt.Errorf("verify/hfs: leafRecords %d != parsed %d", leafRecords, n)
+	if uint64(catBlocks)*blockSz < uint64(totalNodes)*uint64(nodeSize) {
+		return nil, fmt.Errorf("verify/hfs: catalog fork %d blocks smaller than %d nodes", catBlocks, totalNodes)
 	}
 
 	c := &Catalog{
@@ -494,97 +486,115 @@ func VerifyHFS(img []byte) (*Catalog, error) {
 		FreeBlocks:  freeBlocks,
 		UsedBlocks:  used,
 	}
-	// parse records; the offset array grows DOWNWARD from the node end:
-	// record i's offset sits at nodeSize-2*(i+1), free space at nodeSize-2*(n+1)
-	freeAt := nodeSize - 2*(n+1)
-	prevOff := 0
-	for i := 0; i < n; i++ {
-		off := int(binary.BigEndian.Uint16(leaf[nodeSize-2*(i+1):]))
-		nextOff := 0
-		if i < n-1 {
-			nextOff = int(binary.BigEndian.Uint16(leaf[nodeSize-2*(i+2):]))
-		} else {
-			nextOff = int(binary.BigEndian.Uint16(leaf[freeAt:])) // free-space entry
+
+	// walk the whole tree from the root: index nodes (kind 0) recurse via
+	// child pointers, leaf nodes (kind -1) yield records in key order.
+	// leafCount counts records seen across all leaves; totalSeen guards
+	// against cycles.
+	leafCount := 0
+	nodesSeen := map[uint32]bool{}
+	var walkNodes func(n uint32) error
+	walkNodes = func(n uint32) error {
+		if nodesSeen[n] {
+			return fmt.Errorf("verify/hfs: catalog node %d visited twice (cycle)", n)
 		}
-		if off%2 != 0 || off < 14 || off >= freeAt {
-			return nil, fmt.Errorf("verify/hfs: record %d offset %d invalid", i, off)
+		nodesSeen[n] = true
+		leaf := img[catOff+int(n)*nodeSize : catOff+(int(n)+1)*nodeSize]
+		count := int(binary.BigEndian.Uint16(leaf[10:]))
+		if count == 0 {
+			return fmt.Errorf("verify/hfs: node %d empty", n)
 		}
-		if nextOff <= off || nextOff > freeAt {
-			return nil, fmt.Errorf("verify/hfs: record %d end %d invalid", i, nextOff)
-		}
-		if off < prevOff {
-			return nil, fmt.Errorf("verify/hfs: record offsets not ascending at %d", i)
-		}
-		prevOff = off
-		keyLen := int(binary.BigEndian.Uint16(leaf[off:]))
-		parent := binary.BigEndian.Uint32(leaf[off+2:])
-		nameLen := int(binary.BigEndian.Uint16(leaf[off+6:]))
-		if keyLen != 6+2*nameLen {
-			return nil, fmt.Errorf("verify/hfs: record %d keyLen %d != 6+2*%d", i, keyLen, nameLen)
-		}
-		name := decodeUTF16BE(leaf[off+8 : off+8+2*nameLen])
-		data := leaf[off+8+2*nameLen : nextOff]
-		e := &CatalogEntry{Parent: parent, Name: name, RecType: int16(int16(binary.BigEndian.Uint16(data[0:])))}
-		switch e.RecType {
-		case 1: // folder (88 bytes)
-			if len(data) != 88 {
-				return nil, fmt.Errorf("verify/hfs: folder %q record %d bytes != 88", name, len(data))
+		freeAt := nodeSize - 2*(count+1)
+		// per-node record span: [start, end)
+		parseNode := func(start, end int) error {
+			off := start
+			keyLen := int(binary.BigEndian.Uint16(leaf[off:]))
+			if keyLen < 6 || 2+keyLen > end-off {
+				return fmt.Errorf("verify/hfs: node %d bad keyLen %d at %d", n, keyLen, off)
 			}
-			e.IsDir = true
-			e.CNID = binary.BigEndian.Uint32(data[8:])
-			e.Mode = binary.BigEndian.Uint16(data[42:])
-			c.Folders[name] = e
-			c.FolderCount++
-		case 2: // file (248 bytes)
-			if len(data) != 248 {
-				return nil, fmt.Errorf("verify/hfs: file %q record %d bytes != 248 (spec: 88 fixed + 80 dataFork + 80 rsrcFork)", name, len(data))
+			parent := binary.BigEndian.Uint32(leaf[off+2:])
+			nameLen := int(binary.BigEndian.Uint16(leaf[off+6:]))
+			if keyLen != 6+2*nameLen {
+				return fmt.Errorf("verify/hfs: node %d keyLen %d != 6+2*%d", n, keyLen, nameLen)
 			}
-			e.CNID = binary.BigEndian.Uint32(data[8:])
-			e.Mode = binary.BigEndian.Uint16(data[42:])
-			e.Logical = binary.BigEndian.Uint64(data[88:96])
-			e.Blocks = binary.BigEndian.Uint32(data[100:104])
-			for k := 0; k < 8; k++ {
-				s := binary.BigEndian.Uint32(data[104+8*k:])
-				cnt := binary.BigEndian.Uint32(data[108+8*k:])
-				if s != 0 || cnt != 0 {
-					e.Extents = append(e.Extents, [2]uint32{s, cnt})
+			name := decodeUTF16BE(leaf[off+8 : off+8+2*nameLen])
+			data := leaf[off+8+2*nameLen : end]
+			e := &CatalogEntry{Parent: parent, Name: name, RecType: int16(binary.BigEndian.Uint16(data[0:]))}
+			parseRecord(c, e, data, name, parent, img)
+			return nil
+		}
+		if leaf[8] == 0x00 { // index node: every record = key || childPtr;
+			// after the LAST record the node's trailing child pointer sits
+			// right after the last record's end (not at freeAt-4: the
+			// free-space gap follows it)
+			lastEnd := 0
+			for i := 0; i < count; i++ {
+				off := int(binary.BigEndian.Uint16(leaf[nodeSize-2*(i+1):]))
+				end := 0
+				if i < count-1 {
+					end = int(binary.BigEndian.Uint16(leaf[nodeSize-2*(i+2):]))
+				} else {
+					end = int(binary.BigEndian.Uint16(leaf[freeAt:]))
 				}
+				if end <= off || off < 14 || end > freeAt {
+					return fmt.Errorf("verify/hfs: index node %d entry %d span [%d,%d) invalid", n, i, off, end)
+				}
+				// child pointer = the 4 bytes right after the key
+				keyLen := int(binary.BigEndian.Uint16(leaf[off:]))
+				childOff := off + 2 + keyLen
+				if childOff+4 > end {
+					return fmt.Errorf("verify/hfs: index node %d entry %d child pointer outside span", n, i)
+				}
+				child := binary.BigEndian.Uint32(leaf[childOff:])
+				if child >= totalNodes {
+					return fmt.Errorf("verify/hfs: index node %d child %d outside %d nodes", n, child, totalNodes)
+				}
+				if err := walkNodes(child); err != nil {
+					return err
+				}
+				lastEnd = childOff + 4
 			}
-			c.Files[name] = e
-			c.FileCount++
-		case 3, 4: // folder/file thread (10 + 2*nameLen)
-			tNameLen := int(binary.BigEndian.Uint16(data[8:]))
-			if len(data) != 10+2*tNameLen {
-				return nil, fmt.Errorf("verify/hfs: thread record %d bytes != %d", len(data), 10+2*tNameLen)
+			trail := binary.BigEndian.Uint32(leaf[lastEnd:])
+			if trail >= totalNodes {
+				return fmt.Errorf("verify/hfs: index node %d trailing child %d outside %d nodes", n, trail, totalNodes)
 			}
-			if nameLen != 0 {
-				return nil, fmt.Errorf("verify/hfs: thread key must have an empty name, got %q", name)
+			if err := walkNodes(trail); err != nil {
+				return err
 			}
-			e.IsThread = true
-			e.CNID = parent // thread key parentID field is the CNID
-			e.Parent = binary.BigEndian.Uint32(data[4:])
-			e.Name = decodeUTF16BE(data[10:]) // real name lives in the record
-			c.Records = append(c.Records, e)
-			continue
-		default:
-			return nil, fmt.Errorf("verify/hfs: record %q unknown rectype %d", name, e.RecType)
+			return nil
 		}
-		c.Records = append(c.Records, e)
-		c.ByCNID[e.CNID] = e
-		// reconstruct file content through its extents
-		if e.RecType == 2 {
-			var buf bytes.Buffer
-			var covered uint64
-			for _, ext := range e.Extents {
-				s, cnt := ext[0], ext[1]
-				buf.Write(img[int(s)*blockSz : int(s+cnt)*blockSz])
-				covered += uint64(cnt) * blockSz
-			}
-			if covered < e.Logical {
-				return nil, fmt.Errorf("verify/hfs: file %q extents cover %d < logical %d", name, covered, e.Logical)
-			}
-			e.Data = buf.Bytes()[:e.Logical]
+		if leaf[8] != 0xFF {
+			return fmt.Errorf("verify/hfs: node %d kind %d invalid (not leaf)", n, leaf[8])
 		}
+		// leaf node: records in order
+		for i := 0; i < count; i++ {
+			off := int(binary.BigEndian.Uint16(leaf[nodeSize-2*(i+1):]))
+			end := 0
+			if i < count-1 {
+				end = int(binary.BigEndian.Uint16(leaf[nodeSize-2*(i+2):]))
+			} else {
+				end = int(binary.BigEndian.Uint16(leaf[freeAt:]))
+			}
+			if off%2 != 0 || off < 14 || end <= off || end > freeAt {
+				return fmt.Errorf("verify/hfs: leaf %d record %d span [%d,%d) invalid", n, i, off, end)
+			}
+			if err := parseNode(off, end); err != nil {
+				return err
+			}
+			leafCount++
+		}
+		return nil
+	}
+	if err := walkNodes(rootNode); err != nil {
+		return nil, err
+	}
+	if uint32(leafCount) != leafRecords {
+		return nil, fmt.Errorf("verify/hfs: leafRecords %d != walked %d", leafRecords, leafCount)
+	}
+	// totalNodes counts the header node (node 0) too, but it is management
+	// data outside the tree walk
+	if uint32(len(nodesSeen))+1 != totalNodes {
+		return nil, fmt.Errorf("verify/hfs: tree nodes %d + header != totalNodes %d", len(nodesSeen), totalNodes)
 	}
 
 	// thread-record cross-check: every file/folder has a thread with the
@@ -595,7 +605,6 @@ func VerifyHFS(img []byte) (*Catalog, error) {
 			threads[r.CNID] = r
 		}
 	}
-	// threads carry: key parentID = cnid; record data parent = real parent
 	for _, r := range c.Records {
 		if !r.IsThread {
 			t, ok := threads[r.CNID]
@@ -647,4 +656,67 @@ func decodeUTF16BE(b []byte) string {
 		u[i] = binary.BigEndian.Uint16(b[2*i:])
 	}
 	return string(utf16.Decode(u))
+}
+
+// parseRecord fills the catalog from one record's data bytes; img is the
+// volume image for file-content reconstruction through extents.
+func parseRecord(c *Catalog, e *CatalogEntry, data []byte, name string, parent uint32, img []byte) error {
+	switch e.RecType {
+	case 1: // folder (88 bytes)
+		if len(data) != 88 {
+			return fmt.Errorf("verify/hfs: folder %q record %d bytes != 88", name, len(data))
+		}
+		e.IsDir = true
+		e.CNID = binary.BigEndian.Uint32(data[8:])
+		e.Mode = binary.BigEndian.Uint16(data[42:])
+		c.Folders[name] = e
+		c.FolderCount++
+	case 2: // file (248 bytes: 88 fixed + 80 dataFork + 80 rsrcFork)
+		if len(data) != 248 {
+			return fmt.Errorf("verify/hfs: file %q record %d bytes != 248 (spec: 88 fixed + 80 dataFork + 80 rsrcFork)", name, len(data))
+		}
+		e.CNID = binary.BigEndian.Uint32(data[8:])
+		e.Mode = binary.BigEndian.Uint16(data[42:])
+		e.Logical = binary.BigEndian.Uint64(data[88:96])
+		e.Blocks = binary.BigEndian.Uint32(data[100:104])
+		for k := 0; k < 8; k++ {
+			s := binary.BigEndian.Uint32(data[104+8*k:])
+			cnt := binary.BigEndian.Uint32(data[108+8*k:])
+			if s != 0 || cnt != 0 {
+				e.Extents = append(e.Extents, [2]uint32{s, cnt})
+			}
+		}
+		c.Files[name] = e
+		c.FileCount++
+	case 3, 4: // folder/file thread (10 + 2*nameLen)
+		tNameLen := int(binary.BigEndian.Uint16(data[8:]))
+		if len(data) != 10+2*tNameLen {
+			return fmt.Errorf("verify/hfs: thread record %d bytes != %d", len(data), 10+2*tNameLen)
+		}
+		e.IsThread = true
+		e.CNID = parent // thread key parentID field is the CNID
+		e.Parent = binary.BigEndian.Uint32(data[4:])
+		e.Name = decodeUTF16BE(data[10:]) // real name lives in the record
+	default:
+		return fmt.Errorf("verify/hfs: record %q unknown rectype %d", name, e.RecType)
+	}
+	c.Records = append(c.Records, e)
+	if _, ok := c.ByCNID[e.CNID]; !ok || e.IsThread {
+		c.ByCNID[e.CNID] = e
+	}
+	// reconstruct file content through its extents
+	if e.RecType == 2 {
+		var buf bytes.Buffer
+		var covered uint64
+		for _, ext := range e.Extents {
+			s, cnt := ext[0], ext[1]
+			buf.Write(img[int(s)*blockSz : int(s+cnt)*blockSz])
+			covered += uint64(cnt) * blockSz
+		}
+		if covered < e.Logical {
+			return fmt.Errorf("verify/hfs: file %q extents cover %d < logical %d", name, covered, e.Logical)
+		}
+		e.Data = buf.Bytes()[:e.Logical]
+	}
+	return nil
 }

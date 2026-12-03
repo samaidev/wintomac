@@ -1,0 +1,109 @@
+package appbundle
+
+import (
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"sort"
+
+	"github.com/samaidev/wintomac/plist"
+)
+
+// CodeResources renders _CodeSignature/CodeResources for the bundle's
+// Contents tree, matching Apple's ad-hoc format:
+//
+//	files  : path -> SHA-1  digest (legacy)
+//	files2 : path -> dict with hash2 = SHA-256 digest
+//
+// Digests cover files under Contents/Resources (plus Info.plist handled
+// separately via CodeDirectory slot 1). The rules dict matches Apple's
+// default resource seal exactly.
+func CodeResources(res *Tree) ([]byte, error) {
+	type finfo struct {
+		sha1   string
+		sha256 string
+	}
+	files := map[string]finfo{}
+	var walk func(prefix string, n *Tree)
+	walk = func(prefix string, n *Tree) {
+		p := prefix + n.Name
+		if !n.IsDir {
+			d1 := sha1.Sum(n.Data)
+			d2 := sha256.Sum256(n.Data)
+			files[p] = finfo{
+				sha1:   base64.StdEncoding.EncodeToString(d1[:]),
+				sha256: base64.StdEncoding.EncodeToString(d2[:]),
+			}
+		}
+		for i := range n.Children {
+			walk(p+"/", &n.Children[i])
+		}
+	}
+	if res != nil {
+		for i := range res.Children {
+			walk("", &res.Children[i])
+		}
+	}
+
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	filesDict := plist.Dict{}
+	files2Dict := plist.Dict{}
+	for _, k := range keys {
+		f := files[k]
+		filesDict[k] = f.sha1
+		files2Dict[k] = plist.Dict{"hash2": f.sha256}
+	}
+	if len(keys) == 0 {
+		// Apple omits empty dicts' keys entirely
+		filesDict = nil
+		files2Dict = nil
+	}
+
+	doc := plist.Dict{
+		"files":  filesDict,
+		"files2": files2Dict,
+		"rules": plist.Dict{
+			"^Resources/":                             true,
+			"^Resources/.*\\.lproj/":                  plist.Dict{"optional": true, "weight": float64(1000)},
+			"^Resources/Base\\.lproj/":                plist.Dict{"weight": float64(1010)},
+			"^Resources/.*\\.lproj/^version\\.plist$": true,
+			"^Resources/.*\\.nib/lo\\.lproj/":         plist.Dict{"omit": true, "weight": float64(1100)},
+			"^[^/]+$":                                 plist.Dict{"nested": true, "weight": float64(10)},
+			"^embedded\\.provisionprofile$":           plist.Dict{"weight": float64(20)},
+			"^version\\.plist$":                       plist.Dict{"weight": float64(20)},
+		},
+		"rules2": plist.Dict{
+			".*\\.lproj/":                      plist.Dict{"optional": true, "weight": float64(1000)},
+			".*\\.lproj/^LC_LOCALE$":           plist.Dict{"omit": true, "weight": float64(1100)},
+			".*\\.lproj/^lo\\.lproj/$":         plist.Dict{"omit": true, "weight": float64(1100)},
+			"^(Contents/)?MacOS/":              plist.Dict{"nested": true, "weight": float64(10)},
+			"^(Contents/)?MacOS/.*\\.dSYM/":    plist.Dict{"nested": true, "weight": float64(20)},
+			"^(Contents/)?PlugIns/.*\\.xpc/":   plist.Dict{"nested": true, "weight": float64(1000)},
+			"^(Contents/)?PlugIns/.*\\.appex/": plist.Dict{"nested": true, "weight": float64(1000)},
+			".*":                               plist.Dict{"weight": float64(2000)},
+		},
+	}
+	b, err := plist.MarshalXML(doc)
+	if err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// Requirements returns the empty requirements set blob Apple writes for
+// ad-hoc signatures (slot 2): a 12-byte CSMAGIC_REQUIREMENTS set whose
+// single entry is the 8-byte empty BlobWrapper.
+func Requirements() []byte {
+	return []byte{
+		0xFA, 0xDE, 0x0C, 0x01, 0x00, 0x00, 0x00, 0x0C, // requirements set, len 12
+		0xFA, 0xDE, 0x0B, 0x01, 0x00, 0x00, 0x00, 0x08, // BlobWrapper, len 8
+	}
+}
+
+var _ = fmt.Sprintf

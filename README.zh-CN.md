@@ -116,11 +116,10 @@ python3 tools/verify_dmg.py dist/MyTool.dmg MyTool
 
 ## 已知限制（v0.1）
 
-- catalog B-tree 使用单个 32 KiB 叶子节点：单个 DMG 约支持 **90–100 个文件**。超出会得到明确报错（不会静默写坏卷）；多叶子 B-tree 是路线图第一位。
-- 每个文件一个连续 extent（单描述符）——对常规二进制足够；暂无 extents 溢出 spill。
-- 不支持 APFS；压缩仅 zlib；暂无 `.DS_Store` 背景图美化；无资源叉。
+- catalog B-tree 为完整多叶子 B-tree（含 index 节点与尾随孩子指针，符合 TN1150）：单个 DMG 可容纳 **数千文件**。每个文件一个连续 extent（单描述符）；暂无 extents 溢出 spill。
+- 不支持 APFS；压缩仅 zlib；无资源叉。
 - 只读挂载时 `fsck_hfs` 可能提示一条"volume header needs minor repair"的轻微修复项；不影响挂载与读写。
-- 签名为仅含 CodeDirectory 的 ad-hoc 签名（Apple Silicon 内核所需）。`codesign --verify` 对整个 bundle 还要求 `_CodeSignature/CodeResources` 封印；Gatekeeper 公证仍需 Apple 官方基础设施。
+- `-background` 为 DMG 提供美化：`.DS_Store`（窗口边界、图标视图参数、背景图别名）+ `-iconpos` 图标坐标。背景格式逆向自 Apple 并通过本地独立校验；真机 Finder 视觉确认待完成。
 
 ## 参考
 
