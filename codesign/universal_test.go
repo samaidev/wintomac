@@ -79,8 +79,8 @@ func TestArm64Uses16KPages(t *testing.T) {
 	if got := binary.BigEndian.Uint32(cd[28:32]); int(got) != want {
 		t.Fatalf("arm64 nCodeSlots = %d, want %d", got, want)
 	}
-	if int(codeLimit) != int(f.Segments[1].FileOff) {
-		t.Fatalf("codeLimit %d != __LINKEDIT fileoff %d", codeLimit, f.Segments[1].FileOff)
+	if int(codeLimit) != int(f.CodeSigOff) {
+		t.Fatalf("codeLimit %d != signature offset %d", codeLimit, f.CodeSigOff)
 	}
 }
 

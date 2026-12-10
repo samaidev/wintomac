@@ -93,6 +93,29 @@ func (f *File) Log2PageSize() uint8 {
 	return 12 // 4096
 }
 
+// ExecSegLimit is the execSegLimit Apple puts in the CodeDirectory: the end
+// (file offset) of the main executable region, i.e. __TEXT.fileoff +
+// __TEXT.filesize. It is NOT a vmsize: __PAGEZERO also has fileoff 0 and a huge
+// vmsize, so picking the largest vmsize is wrong (AMFI rejects that).
+func (f *File) ExecSegLimit() uint64 {
+	for _, s := range f.Segments {
+		if s.Name == "__TEXT" {
+			return s.FileOff + s.FileSize
+		}
+	}
+	return 0
+}
+
+// ExecSegBase is the file offset where the main executable region starts.
+func (f *File) ExecSegBase() uint64 {
+	for _, s := range f.Segments {
+		if s.Name == "__TEXT" {
+			return s.FileOff
+		}
+	}
+	return 0
+}
+
 // ArchName is the lipo spelling of this image's cpu type.
 func (f *File) ArchName() string { return ArchName(f.CpuType) }
 

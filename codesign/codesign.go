@@ -34,6 +34,10 @@ const (
 	// special slots.
 
 	cdVersion = 0x20400
+	// cdAdhoc marks the signature as ad-hoc (no CMS blob). Apple sets this on
+	// `codesign -s -` output; without it the signature is not considered a
+	// signature at all by codesign --verify.
+	cdAdhoc = 0x2
 )
 
 // SpecialSlots carries the blobs for the CodeDirectory's negative special
@@ -107,27 +111,16 @@ func signThin(image []byte, identifier string, slots SpecialSlots) ([]byte, erro
 		base = image[:f.CodeSigOff]
 	}
 
-	// codeLimit = end of executable region. Page hashes must cover the FINAL
-	// mach header (patched LC_CODE_SIGNATURE), so we size the signature,
-	// patch the header FIRST, then hash the patched file and fill the blob.
-	codeLimit := uint32(le.FileOff)
-
-	pages := (int(codeLimit) + pageSize - 1) / pageSize
-
-	// special-slot blobs in slot order 1..3 (absent slots are skipped;
-	// nSpecialSlots = the highest slot present, missing middle slots hash
-	// the empty blob)
-	// SuperBlob entries: only the requirements blob (slot 2) appears in
-	// the SuperBlob — observed Apple ad-hoc bundle signatures carry exactly
-	// {CodeDirectory, requirements, (BlobWrapper)}. Info.plist and
-	// CodeResources never get blob entries; their digests live only in the
-	// CodeDirectory's special-hash ladder.
+	// Special-slot ladder: slot 1 = Info.plist, slot 2 = requirements blob,
+	// slot 3 = CodeResources. Their digests live ONLY in the CodeDirectory
+	// (as negative slots); the SuperBlob carries the requirements blob and,
+	// for bundles, an empty CodeResources wrapper — exactly what Apple's
+	// ad-hoc bundle signature looks like.
 	var slotBlobs []blob
 	if len(slots.Requirements) > 0 {
 		slotBlobs = append(slotBlobs, blob{typ: 2, data: slots.Requirements})
+		slotBlobs = append(slotBlobs, blob{typ: 0x10000, data: emptyBlob()})
 	}
-	// hash ladder: slot 1 = Info.plist, slot 2 = requirements blob,
-	// slot 3 = CodeResources; nSpecial = highest slot with data
 	nSpecial := 0
 	slotData := map[int][]byte{}
 	if len(slots.InfoPlist) > 0 {
@@ -154,24 +147,36 @@ func signThin(image []byte, identifier string, slots SpecialSlots) ([]byte, erro
 		ladder[s-1] = h[:]
 	}
 
-	// provisional CD: same page count and ladder size (zero hashes; size
-	// math identical since hashSize is fixed 32 bytes/slot)
-	prov := make([][]byte, pages)
-	for i := range prov {
-		prov[i] = make([]byte, sha256.Size)
+	// codeLimit is the end of the signed region = where the signature begins.
+	// It therefore depends on the signature size, and the signature size
+	// depends on the page count, which depends on codeLimit: iterate to the
+	// fixed point (converges in one or two rounds).
+	sigOff := len(base)
+	if r := sigOff % 16; r != 0 {
+		sigOff += 16 - r
 	}
-	provLadder := make([][]byte, len(ladder))
-	for i := range provLadder {
-		provLadder[i] = make([]byte, sha256.Size)
+	codeLimit := uint32(sigOff)
+	var sigSize uint32
+	for i := 0; i < 8; i++ {
+		pages := (int(codeLimit) + pageSize - 1) / pageSize
+		zero := make([][]byte, pages)
+		for j := range zero {
+			zero[j] = make([]byte, sha256.Size)
+		}
+		provCD := buildCodeDirectoryLadder(identifier, codeLimit, log2Page, nSpecial,
+			f.ExecSegLimit(), ladder, zero)
+		raw := len(buildSuperBlob(append([]blob{{typ: 0, data: provCD}}, slotBlobs...)))
+		sigSize = uint32((raw + 15) / 16 * 16) // 16-byte aligned, like Apple
+		next := len(base)
+		if r := next % 16; r != 0 {
+			next += 16 - r
+		}
+		sigOff = next
+		if uint32(sigOff) == codeLimit {
+			break
+		}
+		codeLimit = uint32(sigOff)
 	}
-	provCD := buildCodeDirectoryLadder(identifier, codeLimit, log2Page, provLadder, prov)
-	sigSize := uint32(len(buildSuperBlob(append([]blob{{typ: 0, data: provCD}}, slotBlobs...))))
-
-	pad := 0
-	if r := len(base) % 16; r != 0 {
-		pad = 16 - r
-	}
-	sigOff := len(base) + pad
 
 	out := make([]byte, sigOff+int(sigSize))
 	copy(out, base)
@@ -180,8 +185,8 @@ func signThin(image []byte, identifier string, slots SpecialSlots) ([]byte, erro
 		return nil, err
 	}
 
-	// real page hashes over the FINAL image
-	var hashes [][]byte
+	pages := (int(codeLimit) + pageSize - 1) / pageSize
+	hashes := make([][]byte, 0, pages)
 	for off := 0; off < int(codeLimit); off += pageSize {
 		end := off + pageSize
 		if end > int(codeLimit) {
@@ -193,13 +198,28 @@ func signThin(image []byte, identifier string, slots SpecialSlots) ([]byte, erro
 	if len(hashes) != pages {
 		return nil, fmt.Errorf("codesign: page count drift")
 	}
-	cd := buildCodeDirectoryLadder(identifier, codeLimit, log2Page, ladder, hashes)
+	cd := buildCodeDirectoryLadder(identifier, codeLimit, log2Page, nSpecial, f.ExecSegLimit(), ladder, hashes)
 	sb := buildSuperBlob(append([]blob{{typ: 0, data: cd}}, slotBlobs...))
+	// Apple pads the signature area to a 16-byte boundary (LC_CODE_SIGNATURE
+	// datasize is a multiple of 16); a ragged datasize makes codesign report
+	// "code or signature have been modified" even when every page hash is right.
+	if r := len(sb) % 16; r != 0 {
+		sb = append(sb, make([]byte, 16-r)...)
+	}
 	if uint32(len(sb)) != sigSize {
 		return nil, fmt.Errorf("codesign: size drift %d != %d", len(sb), sigSize)
 	}
 	copy(out[sigOff:], sb)
 	return out, nil
+}
+
+// emptyBlob is a BlobWrapper header with no payload (Apple emits one for the
+// bundle CodeResources slot in ad-hoc signatures).
+func emptyBlob() []byte {
+	b := make([]byte, 8)
+	binary.BigEndian.PutUint32(b[0:4], 0xfade0b01)
+	binary.BigEndian.PutUint32(b[4:8], 8)
+	return b
 }
 
 type blob struct {
@@ -209,67 +229,59 @@ type blob struct {
 
 // buildCodeDirectory assembles a CodeDirectory v0x20400 with SHA-256 hashes.
 func buildCodeDirectory(identifier string, codeLimit uint32, hashes [][]byte) []byte {
-	return buildCodeDirectoryLadder(identifier, codeLimit, 12, nil, hashes)
+	return buildCodeDirectoryLadder(identifier, codeLimit, 12, 0, 0, nil, hashes)
 }
 
 // buildCodeDirectoryLadder assembles a CodeDirectory v0x20400 with SHA-256
 // hashes and an optional special-slot hash ladder (slot 1 first, stored
 // immediately BEFORE the code slots in the hash area).
-func buildCodeDirectoryLadder(identifier string, codeLimit uint32, log2Page byte, special, hashes [][]byte) []byte {
-	// fixed part:
-	//   magic(4) length(4) version(4) flags(4) hashOff(4) identOff(4)
-	//   nSpecial(4) nCode(4) codeLimit(4) hashSize(1) hashType(1)
-	//   platform(1) log2page(1) spare2(4) scatter/au16 + spare3a/b (4)
-	//   teamOff(4) x[3] u32 + spare4 u8 + execBase(8) execLimit(8)
-	//   execFlags(8) runtime(4) preEncrypt(4) — v0x20200 fields
-	// then identifier string, then special-slot hashes (none), then code
-	// slot hashes.
-	identOff := uint32(88 + 8) // fixed header is 88 bytes; identifier right after
-	// header sizes (see checker.c):
-	//  0:magic 4:length 8:version 12:flags 16:hashOffset 20:identOffset
-	//  24:nSpecialSlots 28:nCodeSlots 32:codeLimit 36:hashSize 37:hashType
-	//  38:platform 39:log2pageSize 40:spare2(u32) 44:scatterOffset(u32)
-	//  48:teamOffset(u32) 52:spare3(u32) 56:codeLimit64 60:spare4(u8) 61-63 pad
-	//  64:execSegBase(u64) 72:execSegLimit(u64) 80:execSegFlags(u64)
-	//  88:runtime(u32) 92:preEncryptOffset(u32) 96:... end of v0x20200 hdr
-	// v0x20400 header is same size (only semantic: >64MB allowed)
-	fixed := 96
-	hashOff := uint32(fixed + len(identifier) + 1)
-	total := hashOff + uint32((len(special)+len(hashes))*sha256.Size)
+func buildCodeDirectoryLadder(identifier string, codeLimit uint32, log2Page byte, nSpecial int,
+	execSegLimit uint64, special, hashes [][]byte) []byte {
+	// Layout per Apple's CodeDirectory (checker.c / cs_blobs.h), v0x20400:
+	//  0 magic, 4 length, 8 version, 12 flags
+	//  16 hashOffset, 20 identOffset
+	//  24 nSpecialSlots, 28 nCodeSlots, 32 codeLimit
+	//  36 hashSize, 37 hashType, 38 platform, 39 log2PageSize
+	//  40 spare2, 44 scatterOffset, 48 teamOffset, 52 spare3
+	//  56 codeLimit64 (u64)  -- 64-bit, not two u32
+	//  64 execSegBase (u64), 72 execSegLimit (u64), 80 execSegFlags (u64)
+	// header ends at 88; identifier string follows, then the special-slot
+	// hashes, then the code slots. hashOffset addresses the FIRST CODE SLOT,
+	// so it must skip nSpecial*32 bytes of ladder.
+	const fixed = 88
+	hashOff := uint32(fixed + len(identifier) + 1 + nSpecial*sha256.Size)
+	total := hashOff + uint32(len(hashes)*sha256.Size)
 
 	var b bytes.Buffer
+	b.Grow(int(total))
 	w32 := func(v uint32) { var t [4]byte; binary.BigEndian.PutUint32(t[:], v); b.Write(t[:]) }
 	w64 := func(v uint64) { var t [8]byte; binary.BigEndian.PutUint64(t[:], v); b.Write(t[:]) }
 
 	w32(magicCodeDirectory)
 	w32(total)
 	w32(cdVersion)
-	w32(0) // flags
+	w32(cdAdhoc) // flags: CS_ADHOC — required for signatures without CMS
 	w32(hashOff)
-	w32(identOff)
-	w32(uint32(len(special))) // nSpecialSlots
+	w32(fixed)            // identOffset
+	w32(uint32(nSpecial)) // nSpecialSlots
 	w32(uint32(len(hashes)))
 	w32(codeLimit)
-	b.WriteByte(byte(sha256.Size)) // hashSize 32
+	b.WriteByte(byte(sha256.Size)) // hashSize
 	b.WriteByte(2)                 // hashType SHA-256
 	b.WriteByte(0)                 // platform
 	b.WriteByte(log2Page)
-	w32(0)                   // spare2
-	w32(0)                   // scatterOffset
-	w32(0)                   // teamOffset
-	w32(0)                   // spare3
-	w32(0)                   // codeLimit64 (zero => use codeLimit)
-	b.WriteByte(0)           // spare4
-	b.Write([]byte{0, 0, 0}) // pad
-	w64(0)                   // execSegBase
-	w64(uint64(codeLimit))   // execSegLimit
-	w64(0)                   // execSegFlags
-	w32(0)                   // runtime
-	w32(0)                   // preEncryptOffset
-	// identifier NUL-terminated
+	w32(0) // spare2
+	w32(0) // scatterOffset
+	w32(0) // teamOffset
+	w32(0) // spare3
+	w64(0) // codeLimit64 (0 => codeLimit is authoritative)
+	w64(0) // execSegBase
+	w64(execSegLimit)
+	w64(1) // execSegFlags: CS_EXECSEG_MAIN_BINARY
+	// identifier, NUL-terminated
 	b.WriteString(identifier)
 	b.WriteByte(0)
-	// hash area: special-slot hashes (slot 1 .. slot nSpecial) then code slots
+	// special-slot ladder (slot 1..nSpecial), then the code-slot hashes
 	for _, h := range special {
 		b.Write(h)
 	}
@@ -277,8 +289,7 @@ func buildCodeDirectoryLadder(identifier string, codeLimit uint32, log2Page byte
 		b.Write(h)
 	}
 	out := b.Bytes()
-	// patch length
-	binary.BigEndian.PutUint32(out[4:8], uint32(len(out)))
+	binary.BigEndian.PutUint32(out[4:8], uint32(len(out))) // length
 	return out
 }
 
