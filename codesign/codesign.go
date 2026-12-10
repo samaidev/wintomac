@@ -33,9 +33,6 @@ const (
 	// blob magic none for requirements in ad-hoc signing; we emit zero
 	// special slots.
 
-	pageSize = 4096
-	log2Page = 12
-
 	cdVersion = 0x20400
 )
 
@@ -59,8 +56,32 @@ func Sign(image []byte, identifier string) ([]byte, error) {
 	return SignSlots(image, identifier, SpecialSlots{})
 }
 
-// SignSlots signs with the bundle special slots filled.
+// SignSlots signs with the bundle special slots filled. Universal images are
+// decoded into their slices, each slice is signed with the page size its CPU
+// type requires, and the container is rebuilt around the signed slices.
 func SignSlots(image []byte, identifier string, slots SpecialSlots) ([]byte, error) {
+	slices, err := macho.Split(image)
+	if err != nil {
+		return nil, err
+	}
+	if len(slices) == 1 {
+		return signThin(slices[0].Data, identifier, slots)
+	}
+	signed := make([]macho.Slice, 0, len(slices))
+	for _, sl := range slices {
+		one, err := signThin(sl.Data, identifier, slots)
+		if err != nil {
+			return nil, fmt.Errorf("codesign: %s slice: %w", macho.ArchName(sl.CpuType), err)
+		}
+		signed = append(signed, macho.Slice{
+			Data: one, CpuType: sl.CpuType, CpuSubtype: sl.CpuSubtype, Align: sl.Align,
+		})
+	}
+	return macho.BuildFat(signed)
+}
+
+// signThin signs one thin Mach-O image in place (signature appended).
+func signThin(image []byte, identifier string, slots SpecialSlots) ([]byte, error) {
 	f, err := macho.Parse(image)
 	if err != nil {
 		return nil, err
@@ -74,6 +95,11 @@ func SignSlots(image []byte, identifier string, slots SpecialSlots) ([]byte, err
 	if le == nil {
 		return nil, fmt.Errorf("codesign: no __LINKEDIT")
 	}
+
+	// Page size and its log2 must match the CPU type: arm64 hashes 16 KiB
+	// pages, x86_64 4 KiB. AMFI on Apple Silicon rejects the wrong one.
+	pageSize := f.PageSize()
+	log2Page := f.Log2PageSize()
 
 	// base = binary without previous signature
 	base := image
@@ -138,7 +164,7 @@ func SignSlots(image []byte, identifier string, slots SpecialSlots) ([]byte, err
 	for i := range provLadder {
 		provLadder[i] = make([]byte, sha256.Size)
 	}
-	provCD := buildCodeDirectoryLadder(identifier, codeLimit, provLadder, prov)
+	provCD := buildCodeDirectoryLadder(identifier, codeLimit, log2Page, provLadder, prov)
 	sigSize := uint32(len(buildSuperBlob(append([]blob{{typ: 0, data: provCD}}, slotBlobs...))))
 
 	pad := 0
@@ -167,7 +193,7 @@ func SignSlots(image []byte, identifier string, slots SpecialSlots) ([]byte, err
 	if len(hashes) != pages {
 		return nil, fmt.Errorf("codesign: page count drift")
 	}
-	cd := buildCodeDirectoryLadder(identifier, codeLimit, ladder, hashes)
+	cd := buildCodeDirectoryLadder(identifier, codeLimit, log2Page, ladder, hashes)
 	sb := buildSuperBlob(append([]blob{{typ: 0, data: cd}}, slotBlobs...))
 	if uint32(len(sb)) != sigSize {
 		return nil, fmt.Errorf("codesign: size drift %d != %d", len(sb), sigSize)
@@ -183,13 +209,13 @@ type blob struct {
 
 // buildCodeDirectory assembles a CodeDirectory v0x20400 with SHA-256 hashes.
 func buildCodeDirectory(identifier string, codeLimit uint32, hashes [][]byte) []byte {
-	return buildCodeDirectoryLadder(identifier, codeLimit, nil, hashes)
+	return buildCodeDirectoryLadder(identifier, codeLimit, 12, nil, hashes)
 }
 
 // buildCodeDirectoryLadder assembles a CodeDirectory v0x20400 with SHA-256
 // hashes and an optional special-slot hash ladder (slot 1 first, stored
 // immediately BEFORE the code slots in the hash area).
-func buildCodeDirectoryLadder(identifier string, codeLimit uint32, special, hashes [][]byte) []byte {
+func buildCodeDirectoryLadder(identifier string, codeLimit uint32, log2Page byte, special, hashes [][]byte) []byte {
 	// fixed part:
 	//   magic(4) length(4) version(4) flags(4) hashOff(4) identOff(4)
 	//   nSpecial(4) nCode(4) codeLimit(4) hashSize(1) hashType(1)
@@ -308,9 +334,12 @@ func patchHeader(out []byte, linkEditFileOff, sigOff, sigSize uint32, f *macho.F
 	if !haveCS {
 		// Append LC_CODE_SIGNATURE into slack after the existing load
 		// commands (Go binaries have page slack; nothing after cmds moves).
-		slack := 4096 - int(f.CmdsEnd%4096)
-		if slack < 16 {
-			return fmt.Errorf("codesign: no slack for LC_CODE_SIGNATURE (need 16, have %d)", slack)
+		// The header region ends where the first segment with fileoff != 0
+		// begins — that is the only guaranteed free space, and it is not
+		// necessarily 4 KiB aligned (arm64 images align to 16 KiB).
+		if need := int(f.CmdsEnd) + 16; need > int(f.DataStart) {
+			return fmt.Errorf("codesign: no slack for LC_CODE_SIGNATURE (need 16, have %d)",
+				int(f.DataStart)-int(f.CmdsEnd))
 		}
 		pos := int(f.CmdsEnd)
 		binary.LittleEndian.PutUint32(out[pos:pos+4], macho.CmdCodeSignature)
