@@ -27,6 +27,7 @@ import (
 	"github.com/samaidev/wintomac/dsstore"
 	"github.com/samaidev/wintomac/hfs"
 	"github.com/samaidev/wintomac/icns"
+	"github.com/samaidev/wintomac/macho"
 )
 
 func main() {
@@ -66,7 +67,7 @@ func main() {
 		*volName = *name
 	}
 
-	exe, err := os.ReadFile(*exePath)
+	exe, err := loadExecutable(*exePath)
 	must(err)
 
 	// 1+3. ad-hoc code signature (required: unsigned binaries are SIGKILLed
@@ -342,4 +343,39 @@ func must(err error) {
 		fmt.Fprintln(os.Stderr, "wintomac:", err)
 		os.Exit(1)
 	}
+}
+
+// loadExecutable reads one thin Mach-O, or merges a comma-separated list of
+// per-architecture slices into a universal container. Passing
+// "tool-darwin-amd64,tool-darwin-arm64" therefore yields a native binary on
+// both Intel and Apple Silicon without needing a macOS builder for either.
+func loadExecutable(spec string) ([]byte, error) {
+	paths := splitList(spec)
+	if len(paths) == 0 {
+		return nil, fmt.Errorf("no -exe given")
+	}
+	if len(paths) == 1 {
+		return os.ReadFile(paths[0])
+	}
+	slices := make([]macho.Slice, 0, len(paths))
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		f, err := macho.Parse(data)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		slices = append(slices, macho.Slice{
+			Data: data, CpuType: f.CpuType, CpuSubtype: f.CpuSubtype,
+		})
+		fmt.Printf("[exe] %s: %s (%d bytes)\n", p, f.ArchName(), len(data))
+	}
+	out, err := macho.BuildFat(slices)
+	if err != nil {
+		return nil, err
+	}
+	fmt.Printf("[exe] universal: %d slices, %d bytes\n", len(slices), len(out))
+	return out, nil
 }
