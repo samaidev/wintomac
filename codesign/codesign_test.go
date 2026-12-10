@@ -102,8 +102,10 @@ func TestSignStructural(t *testing.T) {
 	}
 	nCode := binary.BigEndian.Uint32(cd[28:])
 	codeLimit := binary.BigEndian.Uint32(cd[32:])
-	if codeLimit != uint32(len(code)) {
-		t.Fatalf("codeLimit %d != %d", codeLimit, len(code))
+	// codeLimit is the end of the signed region, i.e. where the signature
+	// starts — that is how Apple counts it (the last __LINKEDIT pages count).
+	if codeLimit != sigOff {
+		t.Fatalf("codeLimit %d != signature offset %d", codeLimit, sigOff)
 	}
 	if nCode != (codeLimit+4095)/4096 {
 		t.Fatalf("nCodeSlots %d wrong for limit %d", nCode, codeLimit)
