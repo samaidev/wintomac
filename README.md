@@ -13,6 +13,8 @@
 
 No Xcode, no command line tools, no macOS VM, no SSH jump host. Cross-compile your Go program, run one command, ship the DMG.
 
+Since v0.2 the same binary also **builds** the darwin side when cgo is involved: `wintomac cross` drives clang + `ld64.lld` against a macOS SDK stub tree, so even Cocoa/WebKit targets no longer need a Mac (see [CGO / ObjC binaries](#cgo--objc-binaries-wintomac-cross)).
+
 ## Install
 
 ```sh
@@ -66,6 +68,66 @@ MyTool.dmg  (UDZO, 8 MB auto-sized)
 | `-appslink` | off | add `/Applications` symlink |
 | `-appout` | *(none)* | also write a zip of the `.app` to this path |
 | `-out` | `.` | output directory for the DMG |
+
+### CGO / ObjC binaries (`wintomac cross`)
+
+A plain `GOOS=darwin go build` gives you a headless binary: with `CGO_ENABLED=0`
+the Cocoa code behind a menu-bar icon (`fyne.io/systray`,
+`getlantern/systray`) is compiled out, and AppKit/WebKit cannot be linked at
+all. Historically that meant a Mac in the loop.
+
+`wintomac cross` removes that requirement on the same host. It drives LLVM's
+`clang` + `ld64.lld` against a macOS SDK stub tree, so the Mach-O itself is
+produced locally:
+
+```sh
+export WINTOMAC_LLVM_BIN=/path/to/llvm/bin      # clang + ld64.lld + llvm-lipo
+export WINTOMAC_SDK=/path/to/MacOSX26.1.sdk     # .tbd stubs + headers
+
+wintomac cross -repo ./myapp -out dist/mytool-arm64 -arch arm64 \
+  -framework Cocoa -framework WebKit
+
+wintomac -exe dist/mytool-arm64 -id com.example.mytool -lsuiElement -out dist
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `-repo` | `.` | Go module directory |
+| `-pkg` | `.` | package pattern inside `-repo` |
+| `-out` | *(required)* | output Mach-O path |
+| `-arch` | `arm64` | `arm64` or `amd64` |
+| `-tags` | *(none)* | build tags (e.g. `desktop,production` for Wails) |
+| `-framework` | `Cocoa,Foundation` | repeatable; add `WebKit`, `UniformTypeIdentifiers`, `UserNotifications`... as needed |
+| `-min` | `11.0` | deployment target (`-mmacosx-version-min` equivalent) |
+| `-llvm`, `-sdk` | env | toolchain locations |
+| `-ldflags` | *(none)* | extra flags appended inside `-ldflags` |
+| `-no-shim` | off | do not link the `__isPlatformVersionAtLeast` shim |
+| `-timeout` | `30m` | build timeout |
+
+Three details are load-bearing; each one was found by hitting the failure:
+
+1. `-fuse-ld=lld` only works through `-ldflags=-extldflags=-fuse-ld=lld`. Inside
+   `CC` it trips Go's `-Werror` ("argument unused during compilation"); inside
+   `CGO_LDFLAGS` it trips Go's cgo-flag whitelist ("invalid flag in
+   go:cgo_ldflag").
+2. `-B none` is mandatory on Windows. Go rewrites `LC_UUID` on darwin by writing
+   `a.out~` and renaming it over `a.out` while still holding the destination
+   open; on Windows that is always `rename a.out~ a.out: Access is denied`.
+   Trade-off: the binary carries no `LC_UUID`, so `dSYM` crash symbolication is
+   unavailable. Runtime behaviour is unaffected.
+3. `-s` must stay out. It enables the `dsymutil`/`strip` finishing step and
+   neither tool exists on Windows. `-w` is the flag you want.
+
+For modern ObjC code the linker also needs `__isPlatformVersionAtLeast`, which
+Apple ships in `libclang_rt.osx.a` but LLVM's Windows release does not carry
+(only `x86_64-windows` builtins). `wintomac` compiles
+`crossbuild/availability_shim.c` -- a weak symbol reading
+`kern.osproductversion` -- and links it automatically; `-no-shim` opts out.
+
+Verified end to end on Windows 11 (LLVM 19.1.7 + MacOSX26.1.sdk, Go 1.26.4):
+a `fyne.io/systray` tray app (64 MB arm64) and a Wails v2.13 / WebKit app
+(24 MB arm64), both then signed and packed into `.app`/`.dmg` by the pipeline
+above.
 
 ## Library use
 

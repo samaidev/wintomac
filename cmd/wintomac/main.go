@@ -31,6 +31,12 @@ import (
 )
 
 func main() {
+	// "wintomac cross" builds the darwin binary first; everything else is the
+	// packaging pipeline below.
+	if len(os.Args) > 1 && os.Args[1] == "cross" {
+		os.Exit(runCross(os.Args[2:]))
+	}
+
 	var (
 		exePath    = flag.String("exe", "", "path to the darwin/amd64 (or arm64) Mach-O executable (required)")
 		name       = flag.String("name", "", "app name (default: derived from the -exe file name)")
