@@ -15,3 +15,5 @@ testdata/hello/hello-darwin*
 *.test
 *.out
 vendor/
+*.log
+build_wm.bat
