@@ -305,170 +305,37 @@ func codeResources(contents *appbundle.Tree, mainRel string) ([]byte, error) {
 	return plist.MarshalXML(doc)
 }
 
+// crRules and crRules2 reproduce the resource rule tables macOS itself
+// writes (dumped from a `codesign --force --sign -` CodeResources on
+// macOS 15). The older 10.9-era table signed with them fails validation
+// with "resource envelope is obsolete (custom omit rules)": the modern
+// table routes by Contents-relative path (^Resources/, ^Info.plist$) and
+// marks only the code directories nested.
 func crRules() plist.Dict {
 	return plist.Dict{
-		"^.*":                           true,
-		"^[^/]+$":                       plist.Dict{"nested": true, "weight": int64(10)},
-		"^([^/]+)/([^/]+)$":             plist.Dict{"weight": int64(20)},
-		"^([^/]+)/([^/]+)/([^/]+)$":     plist.Dict{"weight": int64(30)},
-		"^.*\\.lproj/":                  plist.Dict{"optional": true, "weight": int64(1000)},
-		"^.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": int64(1100)},
-		"^version.plist$":               true,
+		"^Resources/":                             true,
+		"^Resources/.*\\.lproj/":                  plist.Dict{"optional": true, "weight": int64(1000)},
+		"^Resources/.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": int64(1100)},
+		"^Resources/Base\\.lproj/":                plist.Dict{"weight": int64(1010)},
+		"^version.plist$":                         true,
 	}
 }
 
 func crRules2() plist.Dict {
 	return plist.Dict{
-		"^.*\\.dSYM($|/)":               plist.Dict{"weight": int64(11)},
-		"^(.*/)?\\.DS_Store$":           plist.Dict{"omit": true, "weight": int64(2000)},
-		"^.*":                           plist.Dict{"weight": int64(20)},
-		"^[^/]+$":                       plist.Dict{"nested": true, "weight": int64(10)},
-		"^([^/]+)/([^/]+)$":             plist.Dict{"weight": int64(20)},
-		"^([^/]+)/([^/]+)/([^/]+)$":     plist.Dict{"weight": int64(30)},
-		"^.*\\.lproj/":                  plist.Dict{"optional": true, "weight": int64(1000)},
-		"^.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": int64(1100)},
-		"^Base\\.lproj/":                plist.Dict{"weight": int64(1010)},
-		"^version.plist$":               true,
-	}
-}
-
-// ---------------------------------------------------------------- tree io
-
-func readTree(dir string) (*appbundle.Tree, error) {
-	fi, err := os.Lstat(dir)
-	if err != nil {
-		return nil, err
-	}
-	return readNode(dir, filepath.Base(dir), fi)
-}
-
-func readNode(p, name string, fi os.FileInfo) (*appbundle.Tree, error) {
-	t := &appbundle.Tree{Name: name, ModTime: fi.ModTime()}
-	switch {
-	case fi.Mode()&os.ModeSymlink != 0:
-		target, err := os.Readlink(p)
-		if err != nil {
-			return nil, err
-		}
-		t.IsSymlink = true
-		t.Data = []byte(target)
-		t.UnixMode = 0120777
-		return t, nil
-	case fi.IsDir():
-		t.IsDir = true
-		t.UnixMode = 040000 | uint32(fi.Mode().Perm())
-		ents, err := os.ReadDir(p)
-		if err != nil {
-			return nil, err
-		}
-		names := make([]string, 0, len(ents))
-		for _, e := range ents {
-			names = append(names, e.Name())
-		}
-		sort.Strings(names)
-		for _, n := range names {
-			cfi, err := os.Lstat(filepath.Join(p, n))
-			if err != nil {
-				return nil, err
-			}
-			child, err := readNode(filepath.Join(p, n), n, cfi)
-			if err != nil {
-				return nil, err
-			}
-			t.Children = append(t.Children, *child)
-		}
-		return t, nil
-	default:
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return nil, err
-		}
-		t.Data = data
-		t.UnixMode = 0100000 | uint32(fi.Mode().Perm())
-		return t, nil
-	}
-}
-
-// writeTree materialises the tree back onto disk (signing changes file sizes,
-// and tar.gz is produced from the on-disk tree afterwards).
-func writeTree(t *appbundle.Tree, dest string) error {
-	if t.IsSymlink {
-		_ = os.Remove(dest)
-		os.MkdirAll(filepath.Dir(dest), 0o755)
-		return os.Symlink(string(t.Data), dest)
-	}
-	if t.IsDir {
-		if err := os.MkdirAll(dest, os.FileMode(t.UnixMode)&os.ModePerm); err != nil {
-			return err
-		}
-		for i := range t.Children {
-			if err := writeTree(&t.Children[i], filepath.Join(dest, t.Children[i].Name)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(dest, t.Data, os.FileMode(t.UnixMode)&os.ModePerm); err != nil {
-		return err
-	}
-	return os.Chmod(dest, os.FileMode(t.UnixMode)&os.ModePerm)
-}
-
-func childNamed(t *appbundle.Tree, name string) *appbundle.Tree {
-	for i := range t.Children {
-		if t.Children[i].Name == name {
-			return &t.Children[i]
-		}
-	}
-	return nil
-}
-
-func findRel(t *appbundle.Tree, rel string) *appbundle.Tree {
-	cur := t
-	for _, part := range strings.Split(rel, "/") {
-		cur = childNamed(cur, part)
-		if cur == nil {
-			return nil
-		}
-	}
-	return cur
-}
-
-// walkFiles visits every non-directory node under t, with rel relative to t.
-func walkFiles(t *appbundle.Tree, prefix string, fn func(rel string, n *appbundle.Tree)) {
-	for i := range t.Children {
-		c := &t.Children[i]
-		rel := path.Join(prefix, c.Name)
-		if c.IsDir {
-			walkFiles(c, rel, fn)
-			continue
-		}
-		fn(rel, c)
-	}
-}
-
-// normalizeModes replaces the meaningless 0666/0777 modes Windows reports
-// with the layout macOS expects: directories 0755, Mach-O images and shell
-// entry points 0755, everything else 0644, symlinks 0777.
-func normalizeModes(t *appbundle.Tree) {
-	switch {
-	case t.IsSymlink:
-		t.UnixMode = 0120777
-	case t.IsDir:
-		t.UnixMode = 040755
-	default:
-		mode := uint32(0644)
-		if isMachO(t.Data) || strings.HasSuffix(t.Name, ".sh") ||
-			strings.HasSuffix(t.Name, ".command") {
-			mode = 0755
-		}
-		t.UnixMode = 0100000 | mode
-	}
-	for i := range t.Children {
-		normalizeModes(&t.Children[i])
+		".*\\.dSYM($|/)":      plist.Dict{"weight": int64(11)},
+		"^(.*/)?\\.DS_Store$": plist.Dict{"omit": true, "weight": int64(2000)},
+		"^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/": plist.Dict{"nested": true, "weight": int64(10)},
+		"^.*":                    true,
+		"^Info\\.plist$":         plist.Dict{"omit": true, "weight": int64(20)},
+		"^PkgInfo$":              plist.Dict{"omit": true, "weight": int64(20)},
+		"^Resources/":            plist.Dict{"weight": int64(20)},
+		"^Resources/.*\\.lproj/": plist.Dict{"optional": true, "weight": int64(1000)},
+		"^Resources/.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": int64(1100)},
+		"^Resources/Base\\.lproj/":                plist.Dict{"weight": int64(1010)},
+		"^[^/]+$":                                 plist.Dict{"nested": true, "weight": int64(10)},
+		"^embedded\\.provisionprofile$":           plist.Dict{"weight": int64(20)},
+		"^version\\.plist$":                       plist.Dict{"weight": int64(20)},
 	}
 }
 
