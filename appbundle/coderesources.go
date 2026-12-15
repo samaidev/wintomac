@@ -3,7 +3,6 @@ package appbundle
 import (
 	"crypto/sha1"
 	"crypto/sha256"
-	"encoding/base64"
 	"fmt"
 	"sort"
 
@@ -21,8 +20,8 @@ import (
 // default resource seal exactly.
 func CodeResources(res *Tree) ([]byte, error) {
 	type finfo struct {
-		sha1   string
-		sha256 string
+		sha1   []byte
+		sha256 []byte
 	}
 	files := map[string]finfo{}
 	var walk func(prefix string, n *Tree)
@@ -31,18 +30,20 @@ func CodeResources(res *Tree) ([]byte, error) {
 		if !n.IsDir {
 			d1 := sha1.Sum(n.Data)
 			d2 := sha256.Sum256(n.Data)
-			files[p] = finfo{
-				sha1:   base64.StdEncoding.EncodeToString(d1[:]),
-				sha256: base64.StdEncoding.EncodeToString(d2[:]),
-			}
+			files[p] = finfo{sha1: d1[:], sha256: d2[:]}
 		}
 		for i := range n.Children {
 			walk(p+"/", &n.Children[i])
 		}
 	}
 	if res != nil {
+		// Keys are relative to Contents/, not to Contents/Resources: Apple's
+		// seal writes `Resources/App.icns`, and codesign --verify matches that
+		// path literally. Emitting a bare basename makes every bundle fail with
+		// "a sealed resource is missing or invalid"
+		// (file added: Resources/App.icns / file missing: App.icns).
 		for i := range res.Children {
-			walk("", &res.Children[i])
+			walk("Resources/", &res.Children[i])
 		}
 	}
 
@@ -56,8 +57,12 @@ func CodeResources(res *Tree) ([]byte, error) {
 	files2Dict := plist.Dict{}
 	for _, k := range keys {
 		f := files[k]
-		filesDict[k] = f.sha1
-		files2Dict[k] = plist.Dict{"hash2": f.sha256}
+		// Apple writes these digests as <data> (NSData). A <string> holding the
+		// same base64 parses as CFString, and SecStaticCode then rejects the
+		// whole bundle with "the sealed resource directory is invalid" even
+		// though the digest bytes are right.
+		filesDict[k] = plist.Data(f.sha1)
+		files2Dict[k] = plist.Dict{"hash2": plist.Data(f.sha256)}
 	}
 	if len(keys) == 0 {
 		// Apple omits empty dicts' keys entirely
