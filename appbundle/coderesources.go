@@ -68,26 +68,8 @@ func CodeResources(res *Tree) ([]byte, error) {
 	doc := plist.Dict{
 		"files":  filesDict,
 		"files2": files2Dict,
-		"rules": plist.Dict{
-			"^Resources/":                             true,
-			"^Resources/.*\\.lproj/":                  plist.Dict{"optional": true, "weight": float64(1000)},
-			"^Resources/Base\\.lproj/":                plist.Dict{"weight": float64(1010)},
-			"^Resources/.*\\.lproj/^version\\.plist$": true,
-			"^Resources/.*\\.nib/lo\\.lproj/":         plist.Dict{"omit": true, "weight": float64(1100)},
-			"^[^/]+$":                                 plist.Dict{"nested": true, "weight": float64(10)},
-			"^embedded\\.provisionprofile$":           plist.Dict{"weight": float64(20)},
-			"^version\\.plist$":                       plist.Dict{"weight": float64(20)},
-		},
-		"rules2": plist.Dict{
-			".*\\.lproj/":                      plist.Dict{"optional": true, "weight": float64(1000)},
-			".*\\.lproj/^LC_LOCALE$":           plist.Dict{"omit": true, "weight": float64(1100)},
-			".*\\.lproj/^lo\\.lproj/$":         plist.Dict{"omit": true, "weight": float64(1100)},
-			"^(Contents/)?MacOS/":              plist.Dict{"nested": true, "weight": float64(10)},
-			"^(Contents/)?MacOS/.*\\.dSYM/":    plist.Dict{"nested": true, "weight": float64(20)},
-			"^(Contents/)?PlugIns/.*\\.xpc/":   plist.Dict{"nested": true, "weight": float64(1000)},
-			"^(Contents/)?PlugIns/.*\\.appex/": plist.Dict{"nested": true, "weight": float64(1000)},
-			".*":                               plist.Dict{"weight": float64(2000)},
-		},
+		"rules":  defaultRules(),
+		"rules2": defaultRules2(),
 	}
 	b, err := plist.MarshalXML(doc)
 	if err != nil {
@@ -112,3 +94,35 @@ func Requirements() []byte {
 }
 
 var _ = fmt.Sprintf
+
+// defaultRules / defaultRules2 are Apple's stock resource-seal rules,
+// transcribed from `_CodeSignature/CodeResources` written by the system
+// codesign on macOS 15. Using anything else makes codesign --strict complain
+// "resource envelope is obsolete (custom omit rules)".
+func defaultRules() plist.Dict {
+	return plist.Dict{
+		"^Resources/":                            true,
+		"^Resources/.*\\.lproj/":                 plist.Dict{"optional": true, "weight": float64(1000)},
+		"^Resources/.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": float64(1100)},
+		"^Resources/Base\\.lproj/":               plist.Dict{"weight": float64(1010)},
+		"^version.plist$":                        true,
+	}
+}
+
+func defaultRules2() plist.Dict {
+	return plist.Dict{
+		".*\\.dSYM($|/)":                                   plist.Dict{"weight": float64(11)},
+		"^(.*/)?\\.DS_Store$":                              plist.Dict{"omit": true, "weight": float64(2000)},
+		"^(Frameworks|SharedFrameworks|PlugIns|Plug-ins|XPCServices|Helpers|MacOS|Library/(Automator|Spotlight|LoginItems))/": plist.Dict{"nested": true, "weight": float64(10)},
+		"^.*":                                                true,
+		"^Info\\.plist$":                                    plist.Dict{"omit": true, "weight": float64(20)},
+		"^PkgInfo$":                                          plist.Dict{"omit": true, "weight": float64(20)},
+		"^Resources/":                                        plist.Dict{"weight": float64(20)},
+		"^Resources/.*\\.lproj/":                            plist.Dict{"optional": true, "weight": float64(1000)},
+		"^Resources/.*\\.lproj/locversion.plist$":           plist.Dict{"omit": true, "weight": float64(1100)},
+		"^Resources/Base\\.lproj/":                          plist.Dict{"weight": float64(1010)},
+		"^[^/]+$":                                            plist.Dict{"nested": true, "weight": float64(10)},
+		"^embedded\\.provisionprofile$":                     plist.Dict{"weight": float64(20)},
+		"^version\\.plist$":                                 plist.Dict{"weight": float64(20)},
+	}
+}
