@@ -281,9 +281,16 @@ func buildCodeDirectoryLadder(identifier string, codeLimit uint32, log2Page byte
 	// identifier, NUL-terminated
 	b.WriteString(identifier)
 	b.WriteByte(0)
-	// special-slot ladder (slot 1..nSpecial), then the code-slot hashes
-	for _, h := range special {
-		b.Write(h)
+	// Special-slot ladder, then the code-slot hashes.
+	//
+	// [FIX 2026-12-15] The ladder is addressed from hashOffset DOWNWARDS:
+	// slot -1 sits immediately before the first code slot, slot -2 before
+	// that, and so on. Writing slot 1 first put every digest in the wrong
+	// slot as soon as nSpecial > 1, and codesign then reported
+	// "invalid signature (code or signature have been modified)" even
+	// though every page hash was right.
+	for i := len(special) - 1; i >= 0; i-- {
+		b.Write(special[i])
 	}
 	for _, h := range hashes {
 		b.Write(h)
