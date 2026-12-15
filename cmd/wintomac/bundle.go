@@ -105,6 +105,13 @@ func runBundle(args []string) int {
 		fmt.Fprintf(os.Stderr, "wintomac bundle: read tree: %v\n", err)
 		return 1
 	}
+	// Windows has no unix permission bits: FileMode.Perm() reports 0666/0777
+	// for every entry, so a bundle read straight off disk would ship a
+	// launcher without the execute bit and macOS would refuse to start it
+	// ("Permission denied" out of execv). Rebuild the modes from what the
+	// files actually are, the way a real .app is laid out.
+	normalizeModes(root)
+
 	contents := childNamed(root, "Contents")
 	if contents == nil {
 		fmt.Fprintln(os.Stderr, "wintomac bundle: no Contents/ in bundle")
@@ -440,6 +447,28 @@ func walkFiles(t *appbundle.Tree, prefix string, fn func(rel string, n *appbundl
 			continue
 		}
 		fn(rel, c)
+	}
+}
+
+// normalizeModes replaces the meaningless 0666/0777 modes Windows reports
+// with the layout macOS expects: directories 0755, Mach-O images and shell
+// entry points 0755, everything else 0644, symlinks 0777.
+func normalizeModes(t *appbundle.Tree) {
+	switch {
+	case t.IsSymlink:
+		t.UnixMode = 0120777
+	case t.IsDir:
+		t.UnixMode = 040755
+	default:
+		mode := uint32(0644)
+		if isMachO(t.Data) || strings.HasSuffix(t.Name, ".sh") ||
+			strings.HasSuffix(t.Name, ".command") {
+			mode = 0755
+		}
+		t.UnixMode = 0100000 | mode
+	}
+	for i := range t.Children {
+		normalizeModes(&t.Children[i])
 	}
 }
 
