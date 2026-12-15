@@ -192,3 +192,27 @@ python3 tools/verify_dmg.py dist/MyTool.dmg MyTool
 ## License
 
 [MIT](LICENSE)
+
+## Install on macOS from the command line
+
+Bundles produced here are **ad-hoc signed** (no Developer ID, no notarization),
+so a double-clicked `.dmg` gets blocked by Gatekeeper while a `curl` install
+works. `scripts/install-macos.sh` does the whole job: download, unzip, install
+into `~/Applications` (no sudo), strip the quarantine xattr, and check the
+signature.
+
+```sh
+curl -fsSL https://samai.cc/install/cgotray.sh | sh
+# or directly against a release asset
+wint_to_url=https://cdn.samai.cc/CgoTray.zip sh scripts/install-macos.sh
+```
+
+Three rules keep the result runnable, and every installer (PCGuy included) has
+to honour them:
+
+1. Ship a **zip with unix modes** - the writer stores `0755` in the archive's
+   external attributes; a zip without them unpacks 0644 and the app never starts.
+2. Unpack with `unzip`/`ditto --noextattr`, not with a tool that discards
+   permissions.
+3. Run `xattr -dr com.apple.quarantine` on the installed bundle before the
+   first launch, or `open -a` will report an unverified developer.
