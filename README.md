@@ -129,6 +129,39 @@ a `fyne.io/systray` tray app (64 MB arm64) and a Wails v2.13 / WebKit app
 (24 MB arm64), both then signed and packed into `.app`/`.dmg` by the pipeline
 above.
 
+### Signing a bare binary (`wintomac sign`)
+
+A cross-compiled Mach-O ships with no signature at all. On Apple Silicon that is
+fatal: the kernel terminates an arm64 binary that carries no code signature. Intel
+hosts are lenient, Gatekeeper is not. `wintomac sign` writes an ad-hoc signature --
+the same CodeDirectory writer the `.app` pipeline uses, with the `Info.plist` /
+`CodeResources` special slots left empty, i.e. exactly what `codesign -s -`
+produces for a single file:
+
+```sh
+wintomac cross -repo ./myapp -out dist/mytool-arm64 -arch arm64
+wintomac sign -in dist/mytool-arm64 -id com.example.mytool -v
+# on macOS:
+codesign --verify --strict dist/mytool-arm64    # exit 0
+```
+
+| Flag | Default | Description |
+|---|---|---|
+| `-in` | *(required)* | Mach-O executable to sign (thin or universal) |
+| `-id` | *(required)* | signing identifier, e.g. `com.example.mytool` |
+| `-out` | same as `-in` | write the signed image somewhere else |
+| `-v` | off | print the size delta |
+
+No Developer ID is involved: the signature is ad-hoc (`flags=0x2`), so the binary
+runs from a terminal, from a shell script, or through a one-line installer, but
+`spctl --assess` still rejects it and a double-clicked `.dmg` is stopped by the
+notarization check. Sign after `wintomac cross` and before bundling -- or pass the
+signed image straight to `-exe`.
+
+Verified on the same Windows 11 host (2026-12-15): `oneapi` arm64 and x86_64
+cross-built binaries signed here both pass `codesign --verify --strict` on macOS
+15.7, and the x86_64 build starts and serves.
+
 ## Library use
 
 Every stage is an importable package, so you can embed the pipeline:
