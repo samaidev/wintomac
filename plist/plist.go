@@ -33,7 +33,16 @@ func xmlValue(b *bytes.Buffer, indent string, v Value) error {
 		fmt.Fprintf(b, "%s<string>%s</string>\n", indent, xmlEscaper.Replace(t))
 	case bool:
 		fmt.Fprintf(b, "%s<%t/>\n", indent, t)
+	case int:
+		// Callers routinely write <integer> as an int literal ("weight": 10);
+		// rejecting it just because the documented contract names int64 is a
+		// needless trap.
+		fmt.Fprintf(b, "%s<integer>%d</integer>\n", indent, t)
+	case int32:
+		fmt.Fprintf(b, "%s<integer>%d</integer>\n", indent, t)
 	case int64:
+		fmt.Fprintf(b, "%s<integer>%d</integer>\n", indent, t)
+	case uint:
 		fmt.Fprintf(b, "%s<integer>%d</integer>\n", indent, t)
 	case uint64:
 		fmt.Fprintf(b, "%s<integer>%d</integer>\n", indent, t)
