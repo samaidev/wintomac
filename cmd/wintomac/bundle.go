@@ -301,26 +301,26 @@ func codeResources(contents *appbundle.Tree, mainRel string) ([]byte, error) {
 func crRules() plist.Dict {
 	return plist.Dict{
 		"^.*":                           true,
-		"^[^/]+$":                       plist.Dict{"nested": true, "weight": 10},
-		"^([^/]+)/([^/]+)$":             plist.Dict{"weight": 20},
-		"^([^/]+)/([^/]+)/([^/]+)$":     plist.Dict{"weight": 30},
-		"^.*\\.lproj/":                  plist.Dict{"optional": true, "weight": 1000},
-		"^.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": 1100},
+		"^[^/]+$":                       plist.Dict{"nested": true, "weight": int64(10)},
+		"^([^/]+)/([^/]+)$":             plist.Dict{"weight": int64(20)},
+		"^([^/]+)/([^/]+)/([^/]+)$":     plist.Dict{"weight": int64(30)},
+		"^.*\\.lproj/":                  plist.Dict{"optional": true, "weight": int64(1000)},
+		"^.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": int64(1100)},
 		"^version.plist$":               true,
 	}
 }
 
 func crRules2() plist.Dict {
 	return plist.Dict{
-		"^.*\\.dSYM($|/)":               plist.Dict{"weight": 11},
-		"^(.*/)?\\.DS_Store$":           plist.Dict{"omit": true, "weight": 2000},
-		"^.*":                           plist.Dict{"weight": 20},
-		"^[^/]+$":                       plist.Dict{"nested": true, "weight": 10},
-		"^([^/]+)/([^/]+)$":             plist.Dict{"weight": 20},
-		"^([^/]+)/([^/]+)/([^/]+)$":     plist.Dict{"weight": 30},
-		"^.*\\.lproj/":                  plist.Dict{"optional": true, "weight": 1000},
-		"^.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": 1100},
-		"^Base\\.lproj/":                plist.Dict{"weight": 1010},
+		"^.*\\.dSYM($|/)":               plist.Dict{"weight": int64(11)},
+		"^(.*/)?\\.DS_Store$":           plist.Dict{"omit": true, "weight": int64(2000)},
+		"^.*":                           plist.Dict{"weight": int64(20)},
+		"^[^/]+$":                       plist.Dict{"nested": true, "weight": int64(10)},
+		"^([^/]+)/([^/]+)$":             plist.Dict{"weight": int64(20)},
+		"^([^/]+)/([^/]+)/([^/]+)$":     plist.Dict{"weight": int64(30)},
+		"^.*\\.lproj/":                  plist.Dict{"optional": true, "weight": int64(1000)},
+		"^.*\\.lproj/locversion.plist$": plist.Dict{"omit": true, "weight": int64(1100)},
+		"^Base\\.lproj/":                plist.Dict{"weight": int64(1010)},
 		"^version.plist$":               true,
 	}
 }
