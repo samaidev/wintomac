@@ -41,6 +41,11 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "cross" {
 		os.Exit(runCross(os.Args[2:]))
 	}
+	// "wintomac bundle" signs/packages an already assembled .app directory
+	// (frozen Python apps, or anything built outside this tool).
+	if len(os.Args) > 1 && os.Args[1] == "bundle" {
+		os.Exit(runBundle(os.Args[2:]))
+	}
 
 	var (
 		exePath    = flag.String("exe", "", "darwin Mach-O executable (required); comma-separate two architectures to emit a universal binary")
