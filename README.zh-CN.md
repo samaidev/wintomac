@@ -67,6 +67,32 @@ MyTool.dmg  (UDZO 压缩, 大小自动)
 | `-appout` | *(无)* | 额外输出 .app 的 zip |
 | `-out` | `.` | DMG 输出目录 |
 
+### 裸二进制签名（`wintomac sign`）
+
+交叉编译出来的 Mach-O 不带任何签名。这在 Apple Silicon 上是致命的：内核会直接
+终止未签名的 arm64 二进制（Intel 机器宽松一些，但 Gatekeeper 不会）。`wintomac
+sign` 写入 ad-hoc 签名，用的是 `.app` 打包链路同一套 CodeDirectory 写入器，
+`Info.plist` / `CodeResources` 特殊槽留空，等价于对单个文件执行 `codesign -s -`：
+
+```sh
+wintomac cross -repo ./myapp -out dist/mytool-arm64 -arch arm64
+wintomac sign -in dist/mytool-arm64 -id com.example.mytool -v
+# 在 macOS 上验证：
+codesign --verify --strict dist/mytool-arm64   # 退出码 0
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-in` | *(必填)* | 待签名的 Mach-O（thin 或 universal） |
+| `-id` | *(必填)* | 签名标识，如 `com.example.mytool` |
+| `-out` | 同 `-in` | 另存路径（默认原地覆盖） |
+| `-v` | 关 | 打印签名前后体积变化 |
+
+全程不涉及 Developer ID：签名是 ad-hoc（`flags=0x2`），所以二进制能从终端、
+脚本、一行安装命令直接跑，但 `spctl --assess` 仍会拒绝，双击 `.dmg` 仍被
+Gatekeeper 的公证检查拦住。签名要放在 `wintomac cross` 之后、打包之前，或者
+直接把签好的文件喂给 `-exe`。
+
 ## 作为库使用
 
 每个环节都是独立包，可以嵌入你自己的构建系统：
