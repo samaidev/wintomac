@@ -58,7 +58,10 @@ func runSign(args []string) int {
 		fmt.Fprintf(os.Stderr, "wintomac sign: read %s: %v\n", *in, err)
 		return 1
 	}
-	if _, err := macho.Parse(data); err != nil {
+	// Split, not Parse: Parse only understands thin images, and every
+	// universal binary (0xcafebabe container) would be rejected here even
+	// though codesign.SignSlots handles them fine.
+	if _, err := macho.Split(data); err != nil {
 		fmt.Fprintf(os.Stderr, "wintomac sign: %s is not a Mach-O image: %v\n", *in, err)
 		return 1
 	}
@@ -68,7 +71,7 @@ func runSign(args []string) int {
 		fmt.Fprintf(os.Stderr, "wintomac sign: %s: %v\n", *in, err)
 		return 1
 	}
-	if _, err := macho.Parse(signed); err != nil {
+	if _, err := macho.Split(signed); err != nil {
 		fmt.Fprintf(os.Stderr, "wintomac sign: self-check failed, refusing to write: %v\n", err)
 		return 1
 	}

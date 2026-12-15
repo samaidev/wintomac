@@ -444,7 +444,9 @@ func walkFiles(t *appbundle.Tree, prefix string, fn func(rel string, n *appbundl
 }
 
 // isMachO reports whether b looks like a thin or universal Mach-O.
+// Split (which falls back to Parse) understands the 0xcafebabe fat container;
+// Parse alone rejects every universal binary.
 func isMachO(b []byte) bool {
-	_, err := macho.Parse(b)
+	_, err := macho.Split(b)
 	return err == nil
 }
