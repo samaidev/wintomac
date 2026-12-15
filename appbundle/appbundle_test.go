@@ -2,6 +2,7 @@ package appbundle
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 
 	"github.com/samaidev/wintomac/internal/verify"
@@ -98,5 +99,31 @@ func TestBuildValidation(t *testing.T) {
 		if _, err := Build(s); err == nil {
 			t.Errorf("expected error for %+v", s)
 		}
+	}
+}
+
+// Resource seal keys must be Contents-relative ("Resources/App.icns"), not
+// bare basenames -- the latter makes codesign --verify --strict fail with
+// "a sealed resource is missing or invalid" on every bundle.
+func TestCodeResourcesKeysAreContentsRelative(t *testing.T) {
+	res := Dir("Resources", File("App.icns", []byte("icns-bytes")))
+	b, err := CodeResources(&res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(b)
+	if !strings.Contains(s, "<key>Resources/App.icns</key>") {
+		t.Fatalf("resource seal key must carry the Resources/ prefix, got:\n%s", s)
+	}
+	if strings.Contains(s, "<key>App.icns</key>") {
+		t.Fatalf("resource seal must not use a bare basename:\n%s", s)
+	}
+	// Digests are NSData in Apple's seal; a <string> makes codesign report
+	// "the sealed resource directory is invalid".
+	if !strings.Contains(s, "<data>") {
+		t.Fatalf("resource seal digests must be <data>, got:\n%s", s)
+	}
+	if strings.Contains(s, "<string>") {
+		t.Fatalf("resource seal digests must not be <string>, got:\n%s", s)
 	}
 }
