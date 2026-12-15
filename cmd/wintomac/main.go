@@ -7,6 +7,11 @@
 //
 //	GOOS=darwin GOARCH=arm64 go build -o mytool-darwin-arm64 ./cmd/mytool
 //	wintomac -exe mytool-darwin-arm64 -id com.example.mytool -icon icon.png -out dist
+//
+// Universal build (one bundle for Intel and Apple Silicon):
+//
+//	GOOS=darwin GOARCH=amd64 go build -o mytool-x86_64 ./cmd/mytool
+//	wintomac -exe mytool-x86_64,mytool-darwin-arm64 -id com.example.mytool -out dist
 package main
 
 import (
@@ -38,7 +43,7 @@ func main() {
 	}
 
 	var (
-		exePath    = flag.String("exe", "", "path to the darwin/amd64 (or arm64) Mach-O executable (required)")
+		exePath    = flag.String("exe", "", "darwin Mach-O executable (required); comma-separate two architectures to emit a universal binary")
 		name       = flag.String("name", "", "app name (default: derived from the -exe file name)")
 		ident      = flag.String("id", "", "bundle identifier, e.g. com.example.mytool (required)")
 		version    = flag.String("version", "1.0.0", "CFBundleVersion / ShortVersionString")

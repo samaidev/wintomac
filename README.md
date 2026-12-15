@@ -216,3 +216,21 @@ to honour them:
    permissions.
 3. Run `xattr -dr com.apple.quarantine` on the installed bundle before the
    first launch, or `open -a` will report an unverified developer.
+
+## Universal binaries (x86_64 + arm64)
+
+`-exe` accepts a comma-separated list of Mach-O files; two or more are merged
+into one universal binary before signing, so a single download runs natively on
+Intel and Apple Silicon alike.
+
+```sh
+# build both slices on Windows (same toolchain, different -arch)
+wintomac cross -arch amd64 -o mytool-x86_64 ./cmd/mytool
+wintomac cross -arch arm64 -o mytool-arm64  ./cmd/mytool
+
+wintomac -exe mytool-x86_64,mytool-arm64 -id com.example.mytool -out dist
+```
+
+The packer prints the merge it performed (`[exe] universal: 2 slices`), signs
+each slice separately, and the resulting bundle verifies with
+`codesign --verify --strict --deep` and `lipo -info` reports `x86_64 arm64`.
