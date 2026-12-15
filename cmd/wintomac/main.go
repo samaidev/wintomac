@@ -41,6 +41,11 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "cross" {
 		os.Exit(runCross(os.Args[2:]))
 	}
+	// "wintomac sign" ad-hoc signs a bare Mach-O (and, since this wiring was
+	// missing, actually works: #9 added runSign but never dispatched to it).
+	if len(os.Args) > 1 && os.Args[1] == "sign" {
+		os.Exit(runSign(os.Args[2:]))
+	}
 	// "wintomac bundle" signs/packages an already assembled .app directory
 	// (frozen Python apps, or anything built outside this tool).
 	if len(os.Args) > 1 && os.Args[1] == "bundle" {
