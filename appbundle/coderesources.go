@@ -100,9 +100,14 @@ func CodeResources(res *Tree) ([]byte, error) {
 // ad-hoc signatures (slot 2): a 12-byte CSMAGIC_REQUIREMENTS set whose
 // single entry is the 8-byte empty BlobWrapper.
 func Requirements() []byte {
+	// An empty requirement set is exactly 12 bytes: magic
+	// kSecRequirementType (0xfade0c01), length 12, then the entry count 0.
+	// Writing a BlobWrapper header in the payload makes SecStaticCode read a
+	// bogus entry count and every code object then fails verification with
+	// "invalid signature (code or signature have been modified)".
 	return []byte{
 		0xFA, 0xDE, 0x0C, 0x01, 0x00, 0x00, 0x00, 0x0C, // requirements set, len 12
-		0xFA, 0xDE, 0x0B, 0x01, 0x00, 0x00, 0x00, 0x08, // BlobWrapper, len 8
+		0x00, 0x00, 0x00, 0x00, // entry count = 0
 	}
 }
 
