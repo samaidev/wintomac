@@ -23,6 +23,11 @@ go install github.com/samaidev/wintomac/cmd/wintomac@latest
 
 or grab a prebuilt binary (`windows/amd64`, `linux/amd64+arm64`, `darwin/amd64+arm64`) from the [Releases](https://github.com/samaidev/wintomac/releases) page.
 
+The binary has **no runtime dependencies** — it is pure Go with zero third-party
+modules. Packaging, signing, `.icns`, HFS+ and DMG writing all work with nothing
+else installed. Only the optional `wintomac cross` (cgo/ObjC compilation) wants a
+C toolchain; see [Toolchain setup](#cgo--objc-binaries-wintomac-cross).
+
 ## Usage
 
 ```sh
@@ -78,7 +83,25 @@ all. Historically that meant a Mac in the loop.
 
 `wintomac cross` removes that requirement on the same host. It drives LLVM's
 `clang` + `ld64.lld` against a macOS SDK stub tree, so the Mach-O itself is
-produced locally:
+produced locally.
+
+Neither piece ships with wintomac. If you do not have them, run
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\setup-toolchain.ps1 -SdkTar .\MacOSX-slim.tar.gz   # Windows
+```
+```sh
+sh scripts/setup-toolchain.sh --sdk-tar ./MacOSX-slim.tar.gz                                       # Linux / macOS
+```
+
+which downloads LLVM, unpacks the SDK, verifies `clang` + `ld64.lld` +
+`llvm-lipo` actually run, and writes an env file. The SDK tarball is produced on
+**any Mac** once by [`scripts/prepare-macos-sdk.sh`](scripts/prepare-macos-sdk.sh)
+(1.9 GB stock SDK → 1.0 GB of headers + `.tbd` stubs → 94 MB tarball, smoke-tested
+before packing). Full walkthrough, download sizes and error table:
+**[docs/toolchain.md](docs/toolchain.md)**.
+
+Then:
 
 ```sh
 export WINTOMAC_LLVM_BIN=/path/to/llvm/bin      # clang + ld64.lld + llvm-lipo
