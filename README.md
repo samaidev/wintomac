@@ -95,11 +95,22 @@ sh scripts/setup-toolchain.sh --sdk-tar ./MacOSX-slim.tar.gz                    
 ```
 
 which downloads LLVM, unpacks the SDK, verifies `clang` + `ld64.lld` +
-`llvm-lipo` actually run, and writes an env file. The SDK tarball is produced on
-**any Mac** once by [`scripts/prepare-macos-sdk.sh`](scripts/prepare-macos-sdk.sh)
-(1.9 GB stock SDK → 1.0 GB of headers + `.tbd` stubs → 94 MB tarball, smoke-tested
-before packing). Full walkthrough, download sizes and error table:
-**[docs/toolchain.md](docs/toolchain.md)**.
+`llvm-lipo` actually run, and writes an env file.
+
+**No Mac handy?** Grab the pre-pruned SDK instead of building one — 94 MB,
+straight from the
+[`sdk-macosx26.1-slim`](https://github.com/samaidev/wintomac/releases/tag/sdk-macosx26.1-slim)
+release:
+
+```sh
+curl -LO https://github.com/samaidev/wintomac/releases/download/sdk-macosx26.1-slim/MacOSX26.1-slim.tar.gz
+# then pass it as above: -SdkTar .\MacOSX26.1-slim.tar.gz   /   --sdk-tar ./MacOSX26.1-slim.tar.gz
+```
+
+Prefer to own the whole supply chain? [`scripts/prepare-macos-sdk.sh`](scripts/prepare-macos-sdk.sh)
+rebuilds that tarball from your own Xcode on any Mac (1.9 GB stock SDK → 1.0 GB of
+headers + `.tbd` stubs → 94 MB, smoke-tested before packing). Full walkthrough,
+download sizes and error table: **[docs/toolchain.md](docs/toolchain.md)**.
 
 Then:
 
