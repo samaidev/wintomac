@@ -30,11 +30,33 @@ cannot be pure Go, because it has to run a real compiler.
 CLT and Xcode are **not** required on the build host. Only the SDK files are, and
 those are just text: headers and `.tbd` stubs.
 
-### Getting the SDK (the one step that needs a Mac)
+### Getting the SDK
 
 Apple's SDKs ship inside Xcode / Command Line Tools, so someone has to copy them
-out of an existing install once. `scripts/prepare-macos-sdk.sh` does it — it
-locates the SDK, prunes it, smoke-tests it, and writes a tarball:
+out of an existing install once. Two ways in.
+
+**A. Download a pre-pruned one — no Mac involved**
+
+[`sdk-macosx26.1-slim`](https://github.com/samaidev/wintomac/releases/tag/sdk-macosx26.1-slim)
+on the releases page carries a ready-made 94 MB tarball of the macOS 26.1 SDK
+(headers + `.tbd` only, no binaries). Verify and unpack:
+
+```sh
+curl -LO https://github.com/samaidev/wintomac/releases/download/sdk-macosx26.1-slim/MacOSX26.1-slim.tar.gz
+shasum -a 256 MacOSX26.1-slim.tar.gz     # expect 3b5e8bfa4df6cab6804452b98a90be306c64b7fbbb3c1362e4444145528adf93
+```
+
+Then hand the file straight to the setup script with `-SdkTar` / `--sdk-tar` and
+skip the rest of this section.
+
+These are Apple SDK headers and TAPI stubs, redistributed for cross-compilation
+convenience. They remain under Apple's SDK license: fine for building, but if you
+want a supply chain you extracted yourself, use option B.
+
+**B. Extract it from your own Mac**
+
+`scripts/prepare-macos-sdk.sh` locates the SDK, prunes it, smoke-tests it, and
+writes a tarball:
 
 ```sh
 # on a Mac that already has Xcode or 'xcode-select --install'
