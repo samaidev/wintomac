@@ -42,7 +42,7 @@ import (
 // availabilityShim compensates for the darwin compiler-rt builtins that the
 // LLVM Windows distribution does not ship.
 //
-//go:embed availability_shim.c
+//go:embed assets/availability_shim.c
 var availabilityShim []byte
 
 // DefaultFrameworks are linked when the caller does not specify any. They cover
